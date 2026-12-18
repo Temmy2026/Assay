@@ -1,6 +1,7 @@
 package main_test
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -41,7 +42,7 @@ func TestGoVersionSingleSource(t *testing.T) {
 		}
 		rel, err := filepath.Rel(repoRoot, path)
 		if err != nil {
-			return err
+			return fmt.Errorf("rel %s: %w", path, err)
 		}
 		rel = filepath.ToSlash(rel)
 		if rel == "go.mod" {
@@ -49,7 +50,7 @@ func TestGoVersionSingleSource(t *testing.T) {
 		}
 		b, err := os.ReadFile(path)
 		if err != nil {
-			return err
+			return fmt.Errorf("read %s: %w", rel, err)
 		}
 		if strings.Contains(string(b), version) {
 			t.Errorf("%s repeats the Go patch version %q from go.mod; derive it instead", rel, version)
