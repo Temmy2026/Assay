@@ -147,6 +147,12 @@ matching section — see [CONTRIBUTING.md](CONTRIBUTING.md#changelog).
   [#781](https://github.com/use-assay/Assay/issues/781),
   [#784](https://github.com/use-assay/Assay/issues/784),
   [#811](https://github.com/use-assay/Assay/issues/811)).
+- **2026-12-18 — asset cache, observe formats, scheduler state.** StellarExpert
+  asset metadata is cached for 20 s by network, code and issuer, with a
+  1024-entry bound (`-cache-asset-ttl`); `-observe` accepts `attested.json` as
+  well as plain-text asset lists; `/readyz` and `/metrics` expose scheduled
+  observation state and failures
+  ([#770](https://github.com/use-assay/Assay/issues/770)–[#773](https://github.com/use-assay/Assay/issues/773)).
 - **2026-12-17 — contract holders.** `holder=` on `GET /api/v1/scan` accepts
   a `C…` contract. Its balance entry in the asset's Stellar Asset Contract is
   read over Stellar RPC and reported with the trustline reasoning, attributed

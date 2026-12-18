@@ -22,8 +22,8 @@ STELLAR_CLI_VERSION := 27.1.0
 .PHONY: help doctor all build build-release test test-notify test-changelog test-preimage test-reproducibility test-stellar-cli-version check-translations test-check-translations cover lint fmt vet run clean \
 	offline-test e2e-standalone \
 	contract-test contract-lint contract-build wasm-size \
-	build-contract deploy-testnet attest reattest test-reattest-corpus test-multisig-admin-plan read check-stellar-cli-version verify-gate verify-wasm \
-	eval-record eval-compare types
+	build-contract deploy-testnet attest reattest test-reattest-corpus test-multisig-admin-plan read check-stellar-cli-version verify-gate verify-wasm test-gate \
+	test-attest-run fuzz check-stellar refresh-fixture eval eval-record eval-compare types
 
 help: ## List every target with a one-line description
 	@awk 'BEGIN {FS = ":.*## "; print "Usage: make <target>\n\nTargets:"} /^[a-zA-Z0-9_.-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)

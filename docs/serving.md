@@ -145,7 +145,7 @@ same set. [cli.md](cli.md) carries the usage text verbatim.
 | `-horizon URL` | `$ASSAY_HORIZON_URL`, else the SDF Horizon for the network | Horizon base URL to read. The flag overrides `ASSAY_HORIZON_URL`. |
 | `-history PATH` | empty | Observation history log (JSON Lines). Empty keeps history **in memory only**: it is lost on restart. See [State](#state-the-history-log). |
 | `-history-retention N` | `256` | Observations kept per asset (minimum 1). |
-| `-observe FILE` | empty | Asset list (one `CODE-ISSUER` per line, `#` comments) to scan on a schedule, recording each result in history. |
+| `-observe FILE` | empty | Asset list to scan on a schedule, recording each result in history. Accepts plain text (one `CODE-ISSUER` per line, `#` comments) or the [`attested.json`](../attested.json) format. |
 | `-observe-interval D` | `6h` | Interval between scheduled scans of `-observe`. The first round runs at startup. |
 | `-trusted-proxies CIDR[,CIDR...]` | empty | Peers whose `X-Forwarded-For` is trusted when keying rate limits. Required behind a proxy; see [Reverse proxy](#reverse-proxy). |
 | `-attested FILE` | empty | Attested-set file in the [`attested.json`](../attested.json) format. `/readyz` then reports the registry's freshness for that set. |
@@ -154,6 +154,7 @@ same set. [cli.md](cli.md) carries the usage text verbatim.
 | `-asset-lists URL[,URL...]` | none | SEP-0042 asset lists consumed as a curation source ([asset-lists.md](asset-lists.md)). |
 | `-cache-directory-ttl D` | `20s` | How long a StellarExpert directory answer is reused ([caching.md](caching.md)). |
 | `-cache-blocklist-ttl D` | `20s` | How long a StellarExpert blocklist answer is reused. |
+| `-cache-asset-ttl D` | `20s` | How long a StellarExpert asset metadata answer is reused. |
 | `-no-cache` | off | Re-fetch curated sources and asset lists on every scan. |
 
 Fixed behaviour, not configurable by flag:

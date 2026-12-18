@@ -260,11 +260,13 @@ type Scanner struct {
 //
 // Ledger lookups are deliberately NOT covered here. See NewWithOptions.
 type Options struct {
-	// ReputationDirectoryTTL and ReputationBlocklistTTL bound how long a
-	// curated StellarExpert answer may be reused, measured from the fetch that
-	// produced it. A zero TTL disables caching of that source.
+	// ReputationDirectoryTTL, ReputationBlocklistTTL and ReputationAssetTTL
+	// bound how long a curated StellarExpert answer may be reused, measured
+	// from the fetch that produced it. A zero TTL disables caching of that
+	// source.
 	ReputationDirectoryTTL time.Duration
 	ReputationBlocklistTTL time.Duration
+	ReputationAssetTTL     time.Duration
 
 	// NoReputationCache disables the reputation cache outright: every scan
 	// re-fetches both curated sources. Use it when a stale answer would be
@@ -285,6 +287,7 @@ func DefaultOptions() Options {
 	return Options{
 		ReputationDirectoryTTL: stellarexpert.DefaultDirectoryTTL,
 		ReputationBlocklistTTL: stellarexpert.DefaultBlocklistTTL,
+		ReputationAssetTTL:     stellarexpert.DefaultAssetTTL,
 		AssetListTTL:           assetlist.DefaultTTL,
 	}
 }
@@ -348,9 +351,11 @@ func expertOptions(opts Options) stellarexpert.Options {
 	o := stellarexpert.DefaultOptions()
 	o.DirectoryTTL = opts.ReputationDirectoryTTL
 	o.BlocklistTTL = opts.ReputationBlocklistTTL
+	o.AssetTTL = opts.ReputationAssetTTL
 	if opts.NoReputationCache {
 		o.DirectoryTTL = 0
 		o.BlocklistTTL = 0
+		o.AssetTTL = 0
 	}
 	return o
 }
@@ -637,15 +642,22 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 		expertAssetAttemptedAt = s.now()
 		expertCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		expertAsset, err := s.Expert.Asset(expertCtx, a.Code, a.Issuer, string(network))
+		answer, err := s.Expert.AssetAnswer(expertCtx, a.Code, a.Issuer, string(network))
 		if err != nil {
 			// The drop is recorded and the scan moves on: this source is
 			// best-effort evidence, never a reason to fail a scan.
 			expertAssetErr = sep1.CanonicalFailure(err)
 			return
 		}
-		expertAssetVal = expertAsset
-		expertAssetFetchedAt = s.now()
+		expertAssetVal = answer.Value
+		// A cache hit keeps the original fetch time so evidence does not claim
+		// false freshness. A fresh fetch is stamped with the scanner's clock,
+		// matching the attempt time recorded above.
+		if answer.FromCache {
+			expertAssetFetchedAt = answer.FetchedAt
+		} else {
+			expertAssetFetchedAt = s.now()
+		}
 	}()
 
 	wg.Wait()

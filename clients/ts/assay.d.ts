@@ -868,6 +868,20 @@ export interface components {
                     age_secs: number;
                 };
             };
+            /** @description Informational scheduled-observation state; does not affect readiness status. Configured by `assay serve -observe FILE`. */
+            scheduler?: {
+                /** @enum {string} */
+                status: "not_configured" | "never_succeeded" | "ok" | "failing" | "stale";
+                interval_secs: number;
+                /** Format: date-time */
+                last_start?: string;
+                /** Format: date-time */
+                last_success?: string;
+                last_start_age_secs: number;
+                last_success_age_secs: number;
+                failures: number;
+                last_error?: string;
+            };
         };
         UpstreamStatus: {
             name: string;
@@ -900,6 +914,12 @@ export interface components {
             source_latency_bucket_counts?: {
                 [key: string]: number[];
             };
+            /** @description Seconds since the last scheduled observation started; -1 if none. */
+            scheduler_last_start_age_seconds?: number;
+            /** @description Seconds since the last successful scheduled observation; -1 if none. */
+            scheduler_last_success_age_seconds?: number;
+            /** @description Cumulative count of failed scheduled scans. */
+            scheduler_failures?: number;
         };
     };
     responses: {
