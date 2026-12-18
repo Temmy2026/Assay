@@ -10,7 +10,7 @@ NETWORK ?= testnet
 SOURCE ?= assay-attester
 CONTRACT_ID ?= CBK4FBIHMDTXCUPE4E3ZDVSFJSCY5FJETTKNIQPN4LFJIKKIBLKIXQ73
 
-.PHONY: all build build-release test test-notify test-preimage test-reproducibility cover lint fmt vet run clean \
+.PHONY: all build build-release test test-notify test-changelog test-preimage test-reproducibility cover lint fmt vet doctor run clean \
 	offline-test \
 	contract-test contract-lint contract-build \
 	build-contract deploy-testnet attest read verify-gate verify-wasm \
@@ -50,6 +50,17 @@ test:
 # runs it alongside the merge-gate tests.
 test-notify:
 	bash ./scripts/test-notify-scheduled-failure.sh
+	bash ./scripts/test-notify-startup-failure.sh
+
+# test-changelog exercises scripts/check-changelog.sh against a temporary
+# repository, covering public surface changes with and without a CHANGELOG.md
+# entry and the documented opt-out label.
+test-changelog:
+	bash ./scripts/test-check-changelog.sh
+
+# doctor checks the local toolchain and reports the Go version go.mod expects.
+doctor:
+	@./scripts/doctor.sh
 
 # test-reproducibility exercises scripts/reproducibility.sh against a stubbed
 # assay binary and fixture tables, covering the PASS/MISMATCH/ENCODING/

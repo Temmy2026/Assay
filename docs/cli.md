@@ -1,8 +1,9 @@
 # The CLI
 
-`assay` is one binary with five subcommands. All of them print human-readable
-JSON by default; every subcommand that produces structured output also has a
-`-raw` form that prints tab-separated values, for scripts and CI.
+`assay` is one binary with several subcommands. All of them print
+human-readable JSON by default; every subcommand that produces structured
+output also has a `-raw` form that prints tab-separated values, for scripts and
+CI.
 
 ```
 usage:
@@ -14,6 +15,9 @@ usage:
                                   print the asset's observation history
   assay serve [-addr] [-history PATH]
                                   serve the HTTP API and UI
+  assay doctor [-network testnet|pubnet] [-horizon URL] [-rpc URL]
+                [-stellar-expert URL] [-timeout D]
+                                  check the runtime configuration and endpoints
 ```
 
 Commands that scan also accept:
@@ -188,6 +192,38 @@ derived transitions. `-history` points that store at an append-only JSON Lines
 log so it survives a restart; without it, history is in memory and lost when the
 process exits. The default retention is 256 observations per asset and the
 policy is in [history.md](history.md).
+
+## assay doctor
+
+Checks the runtime configuration against the endpoints a scan uses and prints
+what is wrong, with a fix hint for each failure. It probes Horizon, Soroban RPC
+and StellarExpert with a short timeout and compares the network passphrases
+Horizon and Soroban RPC report against the selected network.
+
+```
+./assay doctor -network testnet
+./assay doctor -network pubnet -horizon https://horizon.stellar.org \
+  -rpc https://mainnet.sorobanrpc.com
+```
+
+Effective values come from the flags, then the environment, then the defaults
+for the selected network:
+
+| Setting | Flag | Environment | Default (testnet) |
+| --- | --- | --- | --- |
+| network | `-network` | `ASSAY_NETWORK` | `testnet` |
+| Horizon | `-horizon` | `ASSAY_HORIZON_URL` | `https://horizon-testnet.stellar.org` |
+| Soroban RPC | `-rpc` | `ASSAY_RPC_URL` | `https://soroban-testnet.stellar.org` |
+| StellarExpert | `-stellar-expert` | `ASSAY_STELLAREXPERT_URL` | `https://api.stellar.expert` |
+
+`pubnet` selects the pubnet default Horizon and RPC endpoints. The output
+lists every effective value and its source (flag, environment or default),
+then one `PASS` or `FAIL` line per endpoint. A network mismatch names both
+passphrases. Any failed check makes the command exit non-zero; an unreachable
+source is reported after `-timeout` (default 3s) instead of hanging.
+
+`make doctor` is the related local toolchain check: it reports the Go version
+`go.mod` expects and verifies the installed Go is new enough.
 
 ## Exit codes
 

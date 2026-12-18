@@ -135,6 +135,9 @@ func usage(w io.Writer) {
                                   print the registry's attest/revoke events for an asset
                                   (CODE-ISSUER or SAC address), bounded by RPC event retention
   assay serve [-addr]             serve the HTTP API and UI
+  assay doctor [-network testnet|pubnet] [-horizon URL] [-rpc URL]
+                [-stellar-expert URL] [-timeout D]
+                                  check the runtime configuration and endpoints
 
 Every command that scans accepts:
   -cache-directory-ttl D   reuse a curated directory answer for D (0 disables)
@@ -187,6 +190,8 @@ func runWith(args []string, d commandDeps) error {
 		return runRegistryHistory(args[1:], d)
 	case "serve":
 		return d.serve(args[1:], log)
+	case "doctor":
+		return runDoctor(args[1:], d)
 	default:
 		usage(d.stderr)
 		return fmt.Errorf("unknown command %q", args[0])
