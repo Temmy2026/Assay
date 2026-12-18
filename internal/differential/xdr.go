@@ -11,7 +11,11 @@ import (
 // base64Decode is a small alias so the parser reads without importing
 // encoding/base64 in three places.
 func base64Decode(s string) ([]byte, error) {
-	return base64.StdEncoding.DecodeString(s)
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("differential: decode base64: %w", err)
+	}
+	return b, nil
 }
 
 // strkeyAlphabet is the base32 alphabet Stellar strkeys use. It is local to
@@ -35,6 +39,13 @@ const strKeyVersionEd25519 = 6 << 3 // 0x30
 // account, for the same reason horizon.Client.Account refuses a record that
 // echoes a different account_id.
 func decodeStrKey(s string) ([]byte, error) {
+	return decodeStrKeyVersion(s, strKeyVersionEd25519, "an ed25519 account")
+}
+
+// decodeStrKeyVersion decodes any 56-character strkey whose version byte is
+// version to its 32-byte payload, with the same checks as decodeStrKey. kind
+// names the expected strkey in errors.
+func decodeStrKeyVersion(s string, version byte, kind string) ([]byte, error) {
 	if len(s) != 56 {
 		return nil, fmt.Errorf("%w: %q is %d characters, want 56", ErrBadAccountID, s, len(s))
 	}
@@ -57,8 +68,8 @@ func decodeStrKey(s string) ([]byte, error) {
 			raw = append(raw, byte(acc>>bits))
 		}
 	}
-	if raw[0] != strKeyVersionEd25519 {
-		return nil, fmt.Errorf("%w: %q is not an ed25519 account strkey", ErrBadAccountID, s)
+	if raw[0] != version {
+		return nil, fmt.Errorf("%w: %q is not %s strkey", ErrBadAccountID, s, kind)
 	}
 	if !strKeyChecksumOK(raw[:33], raw[33:]) {
 		return nil, fmt.Errorf("%w: %q fails its checksum", ErrBadAccountID, s)

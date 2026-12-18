@@ -121,7 +121,7 @@ The related case where the flags themselves were never read is
 | Axis | Field | Values | Question it answers |
 | --- | --- | --- | --- |
 | Severity | `Report.Severity`, `Report.Base` | `clear`, `low`, `medium`, `high`, `critical` (+ Go-only `unevaluated`) | What can the issuer do to a holder's balance? |
-| Accountability | `Report.Accountability` | `unknown`, `unverified`, `verified` | Who, if anyone, publicly claims this asset? |
+| Accountability | `Report.Accountability`, `Report.AccountabilityReason` | `unknown`, `unverified`, `verified`, plus reason `fetch_failed`/`not_claimed`/`mismatch`/`no_home_domain` | Who, if anyone, publicly claims this asset? |
 | Verdict state | `Report.State` | `valid`, `unknown`, `stale` | Is this answer complete and current? |
 | Completeness | `Report.Undetermined`, `undetermined_checks` | `true`/`false`, list of check IDs | Did every source answer? |
 | On-chain storage | `get_safety` | `None`, `Some(Safety)`, (archived restores) | Does a claim stand? |
@@ -158,6 +158,30 @@ The values are ABI: do not renumber them.
   [#32](https://github.com/use-assay/Assay/issues/32), the dependency of the
   issue that produced this page.
 
+### Worked examples — one asset per level
+
+A rule is easier to trust when a level can be checked against a capture. Each
+row cites the fixture under
+[`internal/mechanics/testdata/`](../internal/mechanics/testdata/PROVENANCE.md)
+that pins it, with the flags that put it there. The fixture paths are the
+re-fetchable record; the codes and issuers below are what those files contain.
+
+| Level | Asset | Flags observed | Why it lands there | Fixture |
+| --- | --- | --- | --- | --- |
+| `clear` (0) | `AQUA-GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFJYQMXPKWRRM5PAV7Y4M67AQUA` | none | No authorization flags, so no power over holders. Accountability is `verified` (aqua.network's toml claims it), and that still does not lower or raise severity — it is a separate axis. | [`aqua-clear-verified`](../internal/mechanics/testdata/aqua-clear-verified/) |
+| `low` (1) | `AQUA-GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFJYQMXPKWRRM5PAV7Y4M67AQUA` (synthetic, `auth_required` added) | `auth_required` only | The issuer decides who may open a trustline. It cannot freeze or confiscate an existing balance, so the highest single capability is `low`. The payload is labelled synthetic in its README; the AQUA toml still claims the asset, so accountability is `verified`. | [`synthetic-auth-required-gating`](../internal/mechanics/testdata/synthetic-auth-required-gating/) (labelled synthetic; see its README) |
+| `medium` (2) | `USDC-GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN` | `auth_revocable` | The issuer can freeze an existing holder's balance. Accountability is `unverified` because `circle.com/.well-known/stellar.toml` answers 404 — the freeze power is real either way, and accountability never discounts it. | [`usdc-revocable-regulated`](../internal/mechanics/testdata/usdc-revocable-regulated/) |
+| `high` (3) | `USDZ-GAKTLPC4ZV37SSCITQ5IS5AQ4WPF4CF4VZJQPPAROSGXMYOATF5U6XPR` | `auth_revocable` + `auth_clawback_enabled` | Clawback is the highest capability, so it sets `high`; revocable is a protocol precondition for it (CAP-0035) and is not added on top. It is not escalated: the issuer is directory-tagged `issuer`, not `malicious`/`unsafe`. | [`usdz-clawback-regulated`](../internal/mechanics/testdata/usdz-clawback-regulated/) |
+| `critical` (4) | `DOGE-GA22IDJNHUMC3XKUCCBFNTQIJOUBWINC5GCXHLJ2V6KZ3OWAXCULNQ7P` | none on the issuer | `base_severity` is `clear` and `severity` is `critical` with `escalated: true`: the blocklist contains `darkpool.digital`. This is the row that shows `critical` is a third party's determination, never a reading of flags. | [`doge-noflags-scam`](../internal/mechanics/testdata/doge-noflags-scam/) |
+| `unevaluated` (5, Go only) | — no asset can exist for it — | none readable | It is the value for "the ledger record was never read" (`Subject.Stat == nil`). A fixture cannot represent it honestly: every corpus subject has an `asset.json`, because a subject without one is a scan that never happened. Pinned instead by `TestFailClosedCapabilityOutageIsUnevaluatedNotClear`, and refused for attestation by `attest.FromReport`. | [`internal/mechanics/fail_closed_test.go`](../internal/mechanics/fail_closed_test.go) |
+
+Two things the table makes visible. First, everything from `low` to `high` is a
+statement about flags — the same numbers would apply to an anonymous issuer.
+Second, `critical` and `clear` can describe the same *capability*: the DOGE row's
+issuer holds no power at all, and the level comes entirely from someone else's
+claim about it. See [severity-model.md](severity-model.md) for why those stay
+two axes rather than one score.
+
 ## Accountability — who stands behind the power
 
 Accountability is reported beside severity and never folded into it
@@ -165,16 +189,20 @@ Accountability is reported beside severity and never folded into it
 
 | Value | Produced by | Consumer action | Most confused with |
 | --- | --- | --- | --- |
-| `unknown` | `sep1-domain`: the issuer advertises no `home_domain` | Nobody has publicly claimed the asset. This is a definite answer. | `unverified` |
-| `unverified` | `sep1-domain`: a `home_domain` exists but the reciprocal claim failed or the toml did not resolve | A claim was attempted and not reciprocated, or not readable. | `unknown` |
-| `verified` | `sep1-domain`: the domain's `stellar.toml` lists this exact code and issuer | A named party has published a claim. It says nothing about the issuer's power or honesty. | `safe` |
+| `unknown` | `sep1-domain`: the issuer advertises no `home_domain`; reason `no_home_domain` | Nobody has publicly claimed the asset. This is a definite answer. | `unverified` |
+| `unverified` | `sep1-domain`: a `home_domain` exists but the reciprocal claim failed or the toml did not resolve; reason `fetch_failed`, `not_claimed`, or `mismatch` | A claim was attempted and not reciprocated, or not readable. Read `accountability_reason` to tell a broken web server from a refused claim. | `unknown` |
+| `verified` | `sep1-domain`: the domain's `stellar.toml` lists this exact code and issuer; no reason | A named party has published a claim. It says nothing about the issuer's power or honesty. | `safe` |
 
-`unverified` deliberately covers two different facts — "the toml did not
-resolve" and "it resolved and did not name this asset" — because SEP-1 does not
-let a consumer distinguish them from the field alone; the distinction survives
-in the attributed evidence and reasoning
-([attestation run](attestation-run.md#sep1-domain)). It does **not** cover
-"nobody claimed it": that is `unknown`.
+`unverified` no longer collapses two different facts. "The toml did not resolve"
+and "it resolved and did not name this asset" are reported as
+`accountability_reason: "fetch_failed"` and `accountability_reason: "not_claimed"`
+respectively, so a consumer switching on the JSON fields can tell a broken web
+server from a refused claim without reading the reasoning text. It does **not**
+cover "nobody claimed it": that is `unknown` with reason `no_home_domain`.
+The `accountability_reason` field is report metadata, not part of the hashed
+evidence preimage; the `accountability` line still renders one of `unknown`,
+`unverified`, `verified` and the encoding is unchanged
+([contract-interface](contract-interface.md#report-fields-outside-the-preimage)).
 
 ## Verdict state — is the answer complete
 
@@ -304,7 +332,10 @@ that produced this page confirmed:
 
 - [severity-model.md](severity-model.md) — "a `clear` asset is not safe",
   "what unevaluated means", "what stale means": all consistent with the
-  severity and verdict-state entries above.
+  severity and verdict-state entries above. In particular, its `unevaluated`
+  (`#32`) and `stale` (`#57`) sections are both covered by the definitions
+  above; `unevaluated` describes unread flags, while `stale` describes a
+  previously complete verdict that has aged beyond its policy window.
 - [checks.md](checks.md) — "'we could not check' and 'this is fine' must never
   render the same", and the 404-versus-5xx rule: consistent with
   [could not check](#could-not-check) and [not listed](#not-listed).
@@ -320,6 +351,9 @@ that produced this page confirmed:
   can get wrong" described gaps since closed (`clear` doubling as not
   evaluated, and the two Horizon flag copies never being compared). Both were
   corrected to match this glossary and the current code.
+- [timestamps.md](timestamps.md) — the source of each timestamp and the
+  upstream clock-skew diagnostic are consistent with the glossary's
+  distinction between observation time and an upstream's claimed time.
 
 ## Related
 

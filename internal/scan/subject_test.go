@@ -37,6 +37,7 @@ func newStubScanner(t *testing.T, cfg stubConfig) *scan.Scanner {
 
 	horizon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Latest-Ledger", "55678123")
 		switch {
 		case r.URL.Path == "/assets":
 			if cfg.horizonAssetFail {
@@ -49,7 +50,7 @@ func newStubScanner(t *testing.T, cfg stubConfig) *scan.Scanner {
 						"asset_type":   "credit_alphanum4",
 						"asset_code":   "USDC",
 						"asset_issuer": scanIssuer,
-						"flags":        map[string]bool{},
+						"flags":        horizonFlagsStub,
 					}},
 				},
 			})
@@ -63,7 +64,7 @@ func newStubScanner(t *testing.T, cfg stubConfig) *scan.Scanner {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"account_id":  scanIssuer,
 					"home_domain": cfg.homeDomain,
-					"flags":       map[string]bool{},
+					"flags":       horizonFlagsStub,
 				})
 				return
 			}
@@ -287,15 +288,80 @@ func TestScannerSubjectErrorMatrix(t *testing.T) {
 	}
 }
 
+// The SEP-23 test vectors: a published base account and two muxed addresses
+// built from it (ids 0 and 420). They are taken from the protocol
+// documentation rather than generated here, so the decoder is checked against
+// bytes other implementations already agree on.
+const (
+	muxedBaseAccount = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ"
+	muxedIDZero      = "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUQ"
+	muxedID420       = "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAABUTGI4"
+)
+
 func TestValidateHolder(t *testing.T) {
 	if err := scan.ValidateHolder(holderIssuer); err != nil {
 		t.Errorf("ValidateHolder(valid) = %v", err)
 	}
-	for _, bad := range []string{"", "not-a-key", "gbrpyhil2ci3fnq4bxlfmndlfjunpu2hy3zmfshonuceoasw7qc7ox2h"} {
+	// An M… holder is accepted: it resolves to the same G… account the lookup
+	// is made against, so refusing it would refuse a real exchange address
+	// whose exposure is fully answerable (issue #410).
+	for _, m := range []string{muxedIDZero, muxedID420} {
+		if err := scan.ValidateHolder(m); err != nil {
+			t.Errorf("ValidateHolder(%q) = %v, want nil", m, err)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"not-a-key",
+		"gbrpyhil2ci3fnq4bxlfmndlfjunpu2hy3zmfshonuceoasw7qc7ox2h",
+		// An M… address whose checksum no longer matches must be refused, not
+		// resolved onto whichever account the remaining bytes spell.
+		muxedID420[:len(muxedID420)-1] + "5",
+	} {
 		if err := scan.ValidateHolder(bad); !errors.Is(err, scan.ErrBadHolder) {
 			t.Errorf("ValidateHolder(%q) error = %v, want ErrBadHolder", bad, err)
 		}
 	}
+}
+
+// TestParseHolderResolvesMuxed pins the M… → G… resolution the trustline check
+// depends on: the base account is the one SEP-23 says the address refers to,
+// and the multiplexing id is decoded from the payload rather than guessed.
+func TestParseHolderResolvesMuxed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		id   uint64
+	}{
+		{"id zero", muxedIDZero, 0},
+		{"id 420", muxedID420, 420},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, id, muxed, err := scan.ParseHolder(tc.in)
+			if err != nil {
+				t.Fatalf("ParseHolder(%q): %v", tc.in, err)
+			}
+			if !muxed {
+				t.Error("muxed = false for an M… address")
+			}
+			if base != muxedBaseAccount {
+				t.Errorf("base = %q, want %q", base, muxedBaseAccount)
+			}
+			if id != tc.id {
+				t.Errorf("id = %d, want %d", id, tc.id)
+			}
+		})
+	}
+
+	t.Run("plain G is passed through", func(t *testing.T) {
+		base, id, muxed, err := scan.ParseHolder(muxedBaseAccount)
+		if err != nil {
+			t.Fatalf("ParseHolder: %v", err)
+		}
+		if muxed || id != 0 || base != muxedBaseAccount {
+			t.Errorf("base = %q, id = %d, muxed = %t", base, id, muxed)
+		}
+	})
 }
 
 func TestScanReturnsReport(t *testing.T) {
@@ -366,6 +432,37 @@ func TestSubjectWithHolder(t *testing.T) {
 		}
 	})
 
+	t.Run("muxed holder resolves to its base account", func(t *testing.T) {
+		sc := newStubScanner(t, stubConfig{homeDomain: scanHomeDom, holderTrustline: true})
+		sub, err := sc.SubjectWithHolder(context.Background(), mustParse(t, "USDC-"+scanIssuer), muxedID420)
+		if err != nil {
+			t.Fatalf("SubjectWithHolder: %v", err)
+		}
+		// The lookup is made against the ledger account; the muxed address is
+		// kept so the report can say the resolution happened.
+		if sub.Holder != muxedBaseAccount {
+			t.Errorf("Holder = %q, want the base account %q", sub.Holder, muxedBaseAccount)
+		}
+		if sub.HolderMuxed != muxedID420 {
+			t.Errorf("HolderMuxed = %q, want %q", sub.HolderMuxed, muxedID420)
+		}
+		if sub.HolderMuxedID != 420 {
+			t.Errorf("HolderMuxedID = %d, want 420", sub.HolderMuxedID)
+		}
+		if sub.HolderTrustline == nil {
+			t.Fatal("HolderTrustline is nil for a muxed holder that holds the asset")
+		}
+	})
+
+	t.Run("malformed muxed holder is refused", func(t *testing.T) {
+		sc := newStubScanner(t, stubConfig{homeDomain: scanHomeDom})
+		_, err := sc.SubjectWithHolder(context.Background(), mustParse(t, "USDC-"+scanIssuer),
+			muxedID420[:len(muxedID420)-1]+"5")
+		if !errors.Is(err, scan.ErrBadHolder) {
+			t.Fatalf("error = %v, want ErrBadHolder", err)
+		}
+	})
+
 	t.Run("empty holder is identical to Subject", func(t *testing.T) {
 		sc := newStubScanner(t, stubConfig{homeDomain: scanHomeDom})
 		sub, err := sc.SubjectWithHolder(context.Background(), mustParse(t, "USDC-"+scanIssuer), "")
@@ -392,5 +489,52 @@ func TestScanWithHolderAddsTrustlineCheck(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("trustline check missing from check set %v", rep.CheckSet)
+	}
+}
+
+// TestScanEvidenceCarriesLedgerSequence verifies issue #402:
+// Horizon evidence records carry the ledger sequence reported by Horizon (from headers or root)
+// as metadata outside the preimage, and it serializes into JSON evidence.
+func TestScanEvidenceCarriesLedgerSequence(t *testing.T) {
+	sc := newStubScanner(t, stubConfig{homeDomain: scanHomeDom, holderTrustline: true})
+	rep, err := sc.ScanWithHolder(context.Background(), mustParse(t, "USDC-"+scanIssuer), holderIssuer)
+	if err != nil {
+		t.Fatalf("ScanWithHolder: %v", err)
+	}
+
+	var horizonEvidenceCount int
+	for _, ev := range rep.Evidence {
+		if strings.HasPrefix(ev.Source, "horizon") {
+			horizonEvidenceCount++
+			if ev.LatestLedger != 55678123 {
+				t.Errorf("evidence %s has LatestLedger = %d, want 55678123", ev.Source, ev.LatestLedger)
+			}
+			if ev.LedgerSequence != 55678123 {
+				t.Errorf("evidence %s has LedgerSequence = %d, want 55678123", ev.Source, ev.LedgerSequence)
+			}
+
+			// Verify JSON marshaling includes both field names
+			data, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatalf("json.Marshal(ev): %v", err)
+			}
+			jsonStr := string(data)
+			if !strings.Contains(jsonStr, `"latest_ledger":55678123`) {
+				t.Errorf("JSON evidence missing latest_ledger: %s", jsonStr)
+			}
+			if !strings.Contains(jsonStr, `"ledger_sequence":55678123`) {
+				t.Errorf("JSON evidence missing ledger_sequence: %s", jsonStr)
+			}
+		} else {
+			// Non-Horizon evidence should not carry ledger sequence
+			if ev.LatestLedger != 0 || ev.LedgerSequence != 0 {
+				t.Errorf("non-horizon evidence %s has non-zero ledger sequence: %d / %d",
+					ev.Source, ev.LatestLedger, ev.LedgerSequence)
+			}
+		}
+	}
+
+	if horizonEvidenceCount == 0 {
+		t.Fatal("expected at least one horizon evidence in scan report")
 	}
 }

@@ -3,9 +3,10 @@ package api
 import (
 	"context"
 	"errors"
-	"net"
 	"net/http"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/use-assay/assay/internal/horizon"
@@ -21,17 +22,19 @@ const (
 	defaultExposureLimit = 10
 	maxExposureLimit     = 50
 
-	// exposureTimeout bounds one page. It is deliberately larger than the
-	// single-scan timeout: a page is many scans sharing one cache, but it
-	// must still end, or one slow upstream would hold the request open.
-	exposureTimeout = 90 * time.Second
-
 	// defaultExposureBurst and defaultExposureRate are the rate limit applied
 	// to exposure when the server is built without its own limiter. The burst
 	// lets a wallet render its first page immediately; the refill lets it
 	// walk the rest without tripping the limit.
 	defaultExposureBurst = 5
 	defaultExposureRate  = 1 // token per second
+
+	// DefaultExposureConcurrency is how many of a page's assets are scanned at
+	// once when Server.ExposureConcurrency is unset. It is a per-request bound:
+	// the per-client rate limit still decides how many requests run, so the
+	// most one client can put on the upstreams at a time is this many scans
+	// per admitted request.
+	DefaultExposureConcurrency = 4
 )
 
 // exposureResponse is the body of GET /api/v1/exposure.
@@ -98,11 +101,16 @@ type exposureAsset struct {
 func (s *Server) handleExposure(w http.ResponseWriter, r *http.Request) {
 	account := r.URL.Query().Get("account")
 	if account == "" {
-		writeJSON(w, http.StatusBadRequest, errorBody{"missing ?account=G... address"})
+		writeJSON(w, http.StatusBadRequest, apiErr(codeMissingParam, "missing ?account=G... address"))
 		return
 	}
-	if err := scan.ValidateHolder(account); err != nil {
-		writeJSON(w, http.StatusBadRequest, errorBody{err.Error()})
+	// A muxed (M…) holder names a virtual sub-account of a ledger account, so
+	// the listing is read from the base G… account it resolves to (SEP-23).
+	// ScanWithHolder below receives the original address, so each asset's
+	// trustline evidence still records the resolution.
+	baseAccount, _, _, err := scan.ParseHolder(account)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, apiErr(codeInvalidHolder, err.Error()))
 		return
 	}
 
@@ -110,7 +118,7 @@ func (s *Server) handleExposure(w http.ResponseWriter, r *http.Request) {
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 1 {
-			writeJSON(w, http.StatusBadRequest, errorBody{"invalid limit: must be a positive integer"})
+			writeJSON(w, http.StatusBadRequest, apiErr(codeInvalidParam, "invalid limit: must be a positive integer"))
 			return
 		}
 		// The bound is enforced by clamping rather than rejecting: a caller
@@ -125,23 +133,27 @@ func (s *Server) handleExposure(w http.ResponseWriter, r *http.Request) {
 	if raw := r.URL.Query().Get("cursor"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 0 {
-			writeJSON(w, http.StatusBadRequest, errorBody{"invalid cursor: must be a non-negative integer"})
+			writeJSON(w, http.StatusBadRequest, apiErr(codeInvalidParam, "invalid cursor: must be a non-negative integer"))
 			return
 		}
 		cursor = n
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), exposureTimeout)
+	timeout := s.ExposureTimeout
+	if timeout <= 0 {
+		timeout = DefaultExposureTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	trustlines, err := s.Scanner.Horizon.Trustlines(ctx, account)
+	trustlines, err := s.Scanner.Horizon.Trustlines(ctx, baseAccount)
 	if err != nil {
 		if errors.Is(err, horizon.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, errorBody{"account not found on the ledger"})
+			writeJSON(w, http.StatusNotFound, apiErr(codeAccountNotFound, "account not found on the ledger"))
 			return
 		}
 		s.loggerFrom(r.Context()).Error("exposure: trustline fetch failed", "account", account, "err", err)
-		writeJSON(w, http.StatusBadGateway, errorBody{"exposure failed: " + err.Error()})
+		writeJSON(w, http.StatusBadGateway, apiErr(codeUpstreamUnavail, "exposure failed: "+err.Error()))
 		return
 	}
 
@@ -161,19 +173,11 @@ func (s *Server) handleExposure(w http.ResponseWriter, r *http.Request) {
 		Assets:  []exposureAsset{},
 	}
 
-	for i := start; i < end; i++ {
-		if ctx.Err() != nil {
-			// The page deadline expired mid-page. The assets already
-			// scanned are returned; the rest are the next page, at the
-			// cursor where they would have been. Stopping here keeps every
-			// entry on the page computed rather than padding it with
-			// answers that were never made.
-			next := i
-			resp.NextCursor = &next
-			break
-		}
-		entry := s.exposureFor(ctx, account, trustlines[i])
-		resp.Assets = append(resp.Assets, entry)
+	entries, next := s.scanExposurePage(ctx, account, trustlines[start:end])
+	resp.Assets = append(resp.Assets, entries...)
+	if next < end-start {
+		resume := start + next
+		resp.NextCursor = &resume
 	}
 	resp.Count = len(resp.Assets)
 	if end < len(trustlines) && resp.NextCursor == nil {
@@ -182,6 +186,81 @@ func (s *Server) handleExposure(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// exposureResult is one slot of a page: the entry, whether its scan was
+// started at all, and whether it finished before the page deadline.
+type exposureResult struct {
+	entry    exposureAsset
+	started  bool
+	finished bool
+}
+
+// scanExposurePage scans a page of trustlines with bounded concurrency and
+// returns the entries to serve, in page order, and the page-relative index of
+// the first trustline not served (len(trustlines) when every one was).
+//
+// Workers take trustlines in ascending order and write each result into its
+// own index, so the page order is the trustline order whatever order the
+// scans finish in, and a failed scan only marks its own slot.
+//
+// On the page deadline the answer is the longest prefix of scans that
+// finished in time, and the returned index is the first that did not, so
+// next_cursor resumes exactly where the served answers stop. Scans that
+// finished after that point are discarded rather than served out of order;
+// their upstream answers are in the scanner's cache for the next page. The
+// one exception keeps pagination moving: if not even the first asset
+// finished, the scan cut short by the deadline is served marked as it came
+// back (undetermined, with its reason), and the cursor moves past it, so a
+// caller is never stuck re-requesting an asset that cannot be answered within
+// one page deadline. That is the behavior the sequential loop always had.
+func (s *Server) scanExposurePage(ctx context.Context, account string, trustlines []horizon.TrustlineBalance) ([]exposureAsset, int) {
+	n := len(trustlines)
+	results := make([]exposureResult, n)
+
+	workers := s.ExposureConcurrency
+	if workers <= 0 {
+		workers = DefaultExposureConcurrency
+	}
+	if workers > n {
+		workers = n
+	}
+
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				// A worker stops taking work once the deadline has passed:
+				// nothing started now could finish in time.
+				if ctx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				entry := s.exposureFor(ctx, account, trustlines[i])
+				results[i] = exposureResult{entry: entry, started: true, finished: ctx.Err() == nil}
+			}
+		}()
+	}
+	wg.Wait()
+
+	entries := make([]exposureAsset, 0, n)
+	for i, r := range results {
+		if r.finished {
+			entries = append(entries, r.entry)
+			continue
+		}
+		if i == 0 && r.started {
+			return append(entries, r.entry), 1
+		}
+		return entries, i
+	}
+	return entries, n
 }
 
 // exposureFor scans one held asset with the account as holder and shapes the
@@ -226,10 +305,7 @@ func (s *Server) exposureFor(ctx context.Context, account string, tl horizon.Tru
 // silently.
 func (s *Server) withExposureLimit(limiter *RateLimiter, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		key := r.RemoteAddr
-		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-			key = host
-		}
+		key := s.ClientKey(r)
 		ok, retry := limiter.Allow(key)
 		if !ok {
 			secs := int64(retry / time.Second)
@@ -237,10 +313,34 @@ func (s *Server) withExposureLimit(limiter *RateLimiter, next http.HandlerFunc) 
 				secs = 1
 			}
 			w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
-			writeJSON(w, http.StatusTooManyRequests, errorBody{
-				"rate limit exceeded: exposure runs full scans per asset; retry in " +
-					strconv.FormatInt(secs, 10) + "s",
-			})
+			writeJSON(w, http.StatusTooManyRequests, apiErr(codeRateLimited,
+				"rate limit exceeded: exposure runs full scans per asset; retry in "+
+					strconv.FormatInt(secs, 10)+"s",
+			))
+			return
+		}
+		next(w, r)
+	}
+}
+
+// withScanLimit wraps the scan handler in the server's per-scan rate limit.
+// Each scan fans out to Horizon, the issuer's domain and StellarExpert; a
+// limit protects those upstreams from being hammered under Assay's
+// User-Agent from a single client. A refused caller is told when to retry.
+func (s *Server) withScanLimit(limiter *RateLimiter, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key := s.ClientKey(r)
+		ok, retry := limiter.Allow(key)
+		if !ok {
+			secs := int64(retry / time.Second)
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
+			writeJSON(w, http.StatusTooManyRequests, apiErr(codeRateLimited,
+				"rate limit exceeded: scan fans out to upstream services; retry in "+
+					strconv.FormatInt(secs, 10)+"s",
+			))
 			return
 		}
 		next(w, r)

@@ -31,7 +31,6 @@
 package temporal
 
 import (
-	"sort"
 	"time"
 
 	"github.com/use-assay/assay/internal/mechanics"
@@ -57,6 +56,11 @@ type Observation struct {
 	Base mechanics.Severity `json:"base_severity"`
 	// Severity is the final severity the report produced.
 	Severity mechanics.Severity `json:"severity"`
+	// Accountability is who, if anyone, publicly claims the asset. It is kept
+	// beside severity rather than folded into it, exactly as Report reports it,
+	// so a diff between two saved reports can say whether the claim changed
+	// without re-reading a domain.
+	Accountability mechanics.Accountability `json:"accountability"`
 	// Undetermined reports that a source the observation depends on did not
 	// answer, so the observation is a partial answer and nothing may be
 	// concluded from what it omits.
@@ -84,6 +88,7 @@ func ObservationFromReport(rep *mechanics.Report) Observation {
 		Mechanics:          rep.Mechanics,
 		Base:               rep.Base,
 		Severity:           rep.Severity,
+		Accountability:     rep.Accountability,
 		Undetermined:       rep.Undetermined,
 		UndeterminedChecks: append([]string{}, rep.UndeterminedChecks...),
 		Evidence:           append([]mechanics.Evidence{}, rep.Evidence...),
@@ -146,6 +151,18 @@ type Transition struct {
 	SeverityAfter  mechanics.Severity `json:"severity_after"`
 	// Attribution names which axis moved severity, if any.
 	Attribution Attribution `json:"attribution"`
+	// Deescalation is set exactly when final severity fell between the two
+	// observations. It is the typed, attributed form of a severity decrease:
+	// it names the source whose claim was withdrawn, so a consumer does not
+	// have to diff evidence by hand to see why an asset came down. Absent means
+	// severity did not fall, not that the comparison could not be made (State
+	// says that). See Deescalation.
+	Deescalation *Deescalation `json:"deescalation,omitempty"`
+
+	// Accountability is the change in who publicly claims the asset, independent
+	// of severity. It carries from/to values and the same State as the pair, so
+	// an undetermined observation yields no verdict on this axis either.
+	Accountability AccountabilityMovement `json:"accountability"`
 }
 
 // Between derives the transition from one observation to the next.
@@ -167,19 +184,19 @@ func Between(from, to Observation) Transition {
 		t.Reason = "fewer than two observations: a transition is the difference " +
 			"between two points in time, and only one is present here. This is " +
 			"not a no-change result."
-		return t
+		return finish(t)
 	case t.From.At.Equal(t.To.At):
 		t.State = Unknown
 		t.Reason = "both observations carry the same timestamp, so neither is " +
 			"later than the other and the direction of the change is undefined. " +
 			"This is not a no-change result."
-		return t
+		return finish(t)
 	case t.From.Undetermined || t.To.Undetermined:
 		t.State = Unknown
 		t.Reason = "an observation is undetermined because a source did not " +
 			"answer, so what it omits must not be read as unchanged. " +
 			undeterminedReason(t.From, t.To)
-		return t
+		return finish(t)
 	}
 
 	t.State = Valid
@@ -192,6 +209,15 @@ func Between(from, to Observation) Transition {
 	t.BaseBefore, t.BaseAfter = t.From.Base, t.To.Base
 	t.SeverityBefore, t.SeverityAfter = t.From.Severity, t.To.Severity
 	t.Attribution = attribution(t.From, t.To)
+	t.Deescalation = deescalation(t)
+	return finish(t)
+}
+
+// finish attaches the accountability movement to a transition whose state and
+// pair are already settled. It is the single exit from Between so every state,
+// including the ones where no comparison could be made, carries the axis.
+func finish(t Transition) Transition {
+	t.Accountability = accountabilityMovement(t)
 	return t
 }
 
@@ -203,6 +229,10 @@ func Between(from, to Observation) Transition {
 // after reading history that turns out to contain a single entry, which is the
 // difference between "we have looked twice and nothing moved" and "we have
 // looked once".
+//
+// Of sees only the last pair. A change older than that — a capability added
+// and removed again before the latest scan — is invisible here; All returns
+// every adjacent transition and Summarize names every bit held at any point.
 func Of(observations []Observation) Transition {
 	if len(observations) < 2 {
 		var only Observation
@@ -212,10 +242,7 @@ func Of(observations []Observation) Transition {
 		return Between(only, Observation{})
 	}
 
-	ordered := append([]Observation(nil), observations...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		return ordered[i].At.Before(ordered[j].At)
-	})
+	ordered := ordered(observations)
 	return Between(ordered[len(ordered)-2], ordered[len(ordered)-1])
 }
 

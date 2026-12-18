@@ -112,6 +112,8 @@ func (s *Severity) UnmarshalJSON(b []byte) error {
 		*s = High
 	case `"critical"`:
 		*s = Critical
+	case `"unevaluated"`:
+		*s = Unevaluated
 	default:
 		return fmt.Errorf("mechanics: unknown severity %s", b)
 	}
@@ -143,6 +145,10 @@ const (
 	// MechTrustlineDeauthorized means the specific holder's trustline has
 	// is_authorized unset: the holder cannot currently transact.
 	MechTrustlineDeauthorized Mechanic = 1 << 7
+	// MechTrustlineMaintainLiabilities means the specific holder's trustline is
+	// in the authorized_to_maintain_liabilities state (CAP-0018): the holder
+	// cannot send or receive but existing open offers remain active.
+	MechTrustlineMaintainLiabilities Mechanic = 1 << 8
 )
 
 // CapabilityMask covers the mechanics that are issuer powers over holders:
@@ -166,6 +172,19 @@ const CapabilityMask = MechAuthRequired | MechAuthRevocable | MechClawbackEnable
 // Any asset matching this mask has severity >= High by construction.
 const ConfiscationMask = MechClawbackEnabled
 
+// PolicyMaskConfiscationOnly is the forbidden-bit mask for a policy that
+// accepts a freeze but never a confiscation. It is the Go-side name for the
+// contract's POLICY_MASK_CONFISCATION_ONLY and is passed to is_safe_masked.
+// The two definitions are pinned together by the ABI drift test.
+const PolicyMaskConfiscationOnly = ConfiscationMask
+
+// PolicyMaskFreezeInclusive is the forbidden-bit mask for a policy that
+// refuses both freeze and confiscation capability. It is the Go-side name for
+// the contract's POLICY_MASK_FREEZE_INCLUSIVE and is passed to
+// is_safe_masked. The two definitions are pinned together by the ABI drift
+// test.
+const PolicyMaskFreezeInclusive = MechAuthRevocable | MechClawbackEnabled
+
 // names is ordered by bit position for stable output.
 var names = []struct {
 	bit  Mechanic
@@ -179,6 +198,7 @@ var names = []struct {
 	{MechBlocklisted, "blocklisted"},
 	{MechTrustlineClawbackEnabled, "trustline_clawback_enabled"},
 	{MechTrustlineDeauthorized, "trustline_deauthorized"},
+	{MechTrustlineMaintainLiabilities, "trustline_maintain_liabilities"},
 }
 
 // Names returns the set bits as their ledger flag names, in bit order.
@@ -190,6 +210,36 @@ func (m Mechanic) Names() []string {
 		}
 	}
 	return out
+}
+
+// ParseMechanicNames turns the mechanic names a serialized report carries back
+// into the bitset the report omitted.
+//
+// Report.Mechanics is deliberately not serialized: the preimage binds the
+// numeric bitset, and the JSON document carries the same information as
+// mechanics.MechanicNames. A reader that only has the document (assay diff, or
+// any other consumer) needs the bits back to compare two reports offline.
+//
+// An unknown name is an error rather than silently dropped: guessing would
+// make a report that names a power this build does not understand compare as
+// if the power were absent, which is precisely the "absent looks unchanged"
+// failure the temporal detectors exist to prevent.
+func ParseMechanicNames(list []string) (Mechanic, error) {
+	var m Mechanic
+	for _, name := range list {
+		found := false
+		for _, n := range names {
+			if n.name == name {
+				m |= n.bit
+				found = true
+				break
+			}
+		}
+		if !found {
+			return 0, fmt.Errorf("mechanics: unknown mechanic %q", name)
+		}
+	}
+	return m, nil
 }
 
 // Accountability reports whether an identifiable party stands behind the
@@ -209,4 +259,37 @@ const (
 	// AccountabilityVerified means the issuer's advertised domain published a
 	// stellar.toml that names this exact code and issuer.
 	AccountabilityVerified Accountability = "verified"
+)
+
+// AccountabilityReason classifies why an accountability verdict was reached, so
+// a consumer can tell "the stellar.toml could not be fetched" from "the
+// stellar.toml was fetched and does not claim this asset" from JSON alone,
+// without reading the reasoning text.
+//
+// It is report metadata, not part of the hashed evidence preimage: the
+// evidence claim text already carries the distinction (for example
+// "not retrievable: status 404" versus "CURRENCIES lists ... none matching"),
+// and adding it to the preimage would re-hash every existing attestation
+// without new evidentiary content. See docs/contract-interface.md.
+//
+// NoHomeDomain pairs with AccountabilityUnknown; the other three pair with
+// AccountabilityUnverified. AccountabilityVerified carries no reason: a
+// reciprocal claim needs no further classification.
+type AccountabilityReason string
+
+const (
+	// AccountabilityReasonFetchFailed means the issuer advertises a home_domain
+	// but its stellar.toml could not be read — HTTP failure, DNS failure, or a
+	// host-policy refusal — so no reciprocal claim could be tested.
+	AccountabilityReasonFetchFailed AccountabilityReason = "fetch_failed"
+	// AccountabilityReasonNotClaimed means the stellar.toml resolved but does
+	// not list this code and issuer, so the domain has not claimed this asset.
+	AccountabilityReasonNotClaimed AccountabilityReason = "not_claimed"
+	// AccountabilityReasonMismatch means the advertised home_domain and the
+	// curated directory's domain disagree about who claims the asset.
+	AccountabilityReasonMismatch AccountabilityReason = "mismatch"
+	// AccountabilityReasonNoHomeDomain means the issuer advertises no
+	// home_domain at all, so there was no claim to verify — accountability is
+	// unknown, not unverified.
+	AccountabilityReasonNoHomeDomain AccountabilityReason = "no_home_domain"
 )

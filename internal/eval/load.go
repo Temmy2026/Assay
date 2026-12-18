@@ -54,22 +54,32 @@ func LoadSubject(fixturesDir, dir string) (*mechanics.Subject, error) {
 	if err := readJSON(filepath.Join(base, "asset.json"), &stat); err != nil {
 		return nil, err
 	}
+	s := &mechanics.Subject{
+		Asset:         mechanics.Asset{Code: stat.AssetCode, Issuer: stat.AssetIssuer},
+		Stat:          &stat,
+		StatFetchedAt: fixtureTime,
+		StatLedger:    stat.LatestLedger,
+		ScannedAt:     fixtureTime,
+	}
+
+	// account.json is required unless an account.404 marker is present, which
+	// signals that the issuer account has been merged (the live scanner would
+	// receive a 404 from /accounts and set IssuerMerged=true).
 	var acct horizon.Account
-	if err := readJSON(filepath.Join(base, "account.json"), &acct); err != nil {
+	acctPath := filepath.Join(base, "account.json")
+	if err := readJSON(acctPath, &acct); err == nil {
+		s.Issuer = &acct
+		s.IssuerFetchedAt = fixtureTime
+		s.IssuerLedger = acct.LatestLedger
+	} else if _, ok := readErrMarker(filepath.Join(base, "account.404")); ok {
+		s.IssuerMerged = true
+	} else {
 		return nil, err
 	}
 
-	s := &mechanics.Subject{
-		Asset:           mechanics.Asset{Code: stat.AssetCode, Issuer: stat.AssetIssuer},
-		Stat:            &stat,
-		StatFetchedAt:   fixtureTime,
-		Issuer:          &acct,
-		IssuerFetchedAt: fixtureTime,
-		ScannedAt:       fixtureTime,
-	}
-
-	if acct.HomeDomain != "" {
-		s.TomlURL = sep1.URLFor(acct.HomeDomain)
+	homeDomain := s.HomeDomain()
+	if homeDomain != "" {
+		s.TomlURL = sep1.URLFor(homeDomain)
 		s.TomlAttemptedAt = fixtureTime
 	}
 	if b, err := os.ReadFile(filepath.Join(base, "stellar.toml")); err == nil {
@@ -98,8 +108,8 @@ func LoadSubject(fixturesDir, dir string) (*mechanics.Subject, error) {
 		s.DirectoryErr = msg
 	}
 	s.BlockedURL = "https://api.stellar.expert/explorer/directory/blocked-domains/"
-	if acct.HomeDomain != "" {
-		s.BlockedURL += acct.HomeDomain
+	if homeDomain != "" {
+		s.BlockedURL += homeDomain
 	} else {
 		// No domain to key the blocklist on: mirror the live scanner so a
 		// no-home_domain fixture exercises the same path production does.
@@ -115,6 +125,47 @@ func LoadSubject(fixturesDir, dir string) (*mechanics.Subject, error) {
 		s.BlockedFetchedAt = fixtureTime
 	} else if msg, ok := readErrMarker(filepath.Join(base, "blocked.err")); ok {
 		s.BlockedErr = msg
+	}
+
+	// The SAC admin (#356) has the same three expressible states. A payload file
+	// means it was read; there is no error-marker form because a fixture that
+	// wants the unread case simply omits the file, and the live scanner records
+	// the RPC failure in Subject.SACAdminErr.
+	if _, err := os.Stat(filepath.Join(base, "sac-admin.json")); err == nil {
+		var a struct {
+			Admin  string `json:"admin"`
+			SAC    string `json:"sac"`
+			URL    string `json:"url"`
+			Ledger int64  `json:"ledger"`
+		}
+		if err := readJSON(filepath.Join(base, "sac-admin.json"), &a); err != nil {
+			return nil, err
+		}
+		s.SACAdmin = a.Admin
+		s.SACAddress = a.SAC
+		s.SACAdminURL = a.URL
+		s.SACAdminLedger = a.Ledger
+		s.SACAdminAttemptedAt = fixtureTime
+		s.SACAdminFetchedAt = fixtureTime
+	}
+
+	// StellarExpert's asset metadata follows the same three-state format as
+	// the other reputation sources: a payload file means the endpoint
+	// answered, an error marker means the fetch was consulted and failed, and
+	// neither means the source was not consulted. The URL and the attempt time
+	// are always recorded, mirroring the live scanner, which always knows
+	// where it would have asked.
+	s.ExpertAssetURL = "https://api.stellar.expert/explorer/public/asset/" + stat.AssetCode + "-" + stat.AssetIssuer
+	s.ExpertAssetAttemptedAt = fixtureTime
+	if _, err := os.Stat(filepath.Join(base, "stellar-expert-asset.json")); err == nil {
+		var a stellarexpert.Asset
+		if err := readJSON(filepath.Join(base, "stellar-expert-asset.json"), &a); err != nil {
+			return nil, err
+		}
+		s.ExpertAsset = &a
+		s.ExpertAssetFetchedAt = fixtureTime
+	} else if msg, ok := readErrMarker(filepath.Join(base, "stellar-expert-asset.err")); ok {
+		s.ExpertAssetErr = msg
 	}
 	return s, nil
 }
@@ -139,7 +190,7 @@ func readErrMarker(path string) (string, bool) {
 func readJSON(path string, out any) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("read %s: %w", path, err)
 	}
 	if err := json.Unmarshal(b, out); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)

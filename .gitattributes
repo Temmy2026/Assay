@@ -2,3 +2,14 @@
 # translate their line endings, or a Windows clone derives a different
 # evidence_hash than the committed digest.
 internal/attest/testdata/vectors/*.preimage -text
+
+# The golden scan response is compared byte-for-byte by the golden test in
+# internal/api: checkout must not translate its line endings, or a Windows
+# clone fails the comparison on formatting alone.
+internal/api/testdata/*.json text eol=lf
+
+# TestDocsUsageBlockMatchesBinary does a literal string search for the fenced
+# usage block. CRLF line endings on Windows change \n to \r\n, breaking the
+# match. Force LF for all Markdown so the test passes on every platform.
+docs/**/*.md text eol=lf
+*.md text eol=lf

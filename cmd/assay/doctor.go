@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	defaultTestnetHorizon = "https://horizon-testnet.stellar.org"
-	defaultPubnetRPC      = "https://mainnet.sorobanrpc.com"
-	doctorTimeout         = 3 * time.Second
+	defaultTestnetRPC = "https://soroban-testnet.stellar.org"
+	defaultPubnetRPC  = "https://mainnet.sorobanrpc.com"
+	doctorTimeout     = 3 * time.Second
 )
 
 // doctorConfig is the effective configuration resolved from flags and
@@ -49,20 +49,20 @@ type doctorCheck struct {
 // source) and one line per check (with a fix hint on failure), and returns a
 // non-zero error when any check fails.
 func runDoctor(args []string, d commandDeps) error {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs := newFlagSet("doctor")
 	networkFlag := fs.String("network", "", "network name (testnet or pubnet) or full passphrase (env ASSAY_NETWORK; default testnet)")
 	horizonFlag := fs.String("horizon", "", "Horizon base URL (env ASSAY_HORIZON_URL; default for the selected network)")
 	rpcFlag := fs.String("rpc", "", "Soroban RPC endpoint (env ASSAY_RPC_URL; default for the selected network)")
 	expertFlag := fs.String("stellar-expert", "", "StellarExpert API root (env ASSAY_STELLAREXPERT_URL; default "+stellarexpert.DefaultURL+")")
 	timeoutFlag := fs.Duration("timeout", doctorTimeout, "timeout for each endpoint probe")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return fmt.Errorf("doctor takes no positional arguments")
+		return usagef("doctor takes no positional arguments")
 	}
 	if *timeoutFlag <= 0 {
-		return fmt.Errorf("doctor: invalid value %v for -timeout: must be positive", *timeoutFlag)
+		return usagef("doctor: invalid value %v for -timeout: must be positive", *timeoutFlag)
 	}
 
 	set := map[string]bool{}
@@ -168,14 +168,14 @@ func doctorNetwork(raw string) (string, horizon.Network, error) {
 	case horizon.PublicNet:
 		return "pubnet", horizon.PublicNet, nil
 	}
-	return "", "", fmt.Errorf("doctor: invalid value %q for -network: use testnet or pubnet", raw)
+	return "", "", usagef("doctor: invalid value %q for -network: use testnet or pubnet", raw)
 }
 
 func networkDefaults(name string) (horizonURL, rpcURL string) {
 	if name == "pubnet" {
 		return horizon.DefaultURL, defaultPubnetRPC
 	}
-	return defaultTestnetHorizon, defaultRPC
+	return horizon.DefaultTestnetURL, defaultTestnetRPC
 }
 
 func probeHorizon(parent context.Context, timeout time.Duration, baseURL, networkName string, expected horizon.Network) doctorCheck {

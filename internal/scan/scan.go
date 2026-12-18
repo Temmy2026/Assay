@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
 	"strings"
@@ -18,15 +19,21 @@ import (
 	"time"
 
 	"github.com/use-assay/assay/internal/assetlist"
+	"github.com/use-assay/assay/internal/clockskew"
 	"github.com/use-assay/assay/internal/horizon"
 	"github.com/use-assay/assay/internal/mechanics"
+	"github.com/use-assay/assay/internal/sac"
+	"github.com/use-assay/assay/internal/sacadmin"
 	"github.com/use-assay/assay/internal/sep1"
 	"github.com/use-assay/assay/internal/stellarexpert"
+	"github.com/use-assay/assay/internal/version"
 )
 
 // DefaultFetchTimeout is the maximum duration allocated to any single source fetch.
-// Five total fetches (two sequential ledger fetches and three concurrent post-account fetches)
-// at 6s each sum to 30s, matching the outer context budget in main.go and api.go.
+// Six fetches run in total: two sequential ledger fetches, then four concurrent
+// post-account fetches. At 6s each the worst case is two sequential windows
+// plus one concurrent window, staying inside the outer 30-second context budget
+// in main.go and api.go.
 const DefaultFetchTimeout = 6 * time.Second
 
 // issuerRE matches a Stellar ed25519 public key.
@@ -50,19 +57,17 @@ var ErrBadAsset = errors.New("scan: invalid asset")
 // Documented in docs/cli.md (exit code) and docs/api.md (HTTP status).
 var ErrNativeAsset = errors.New("native asset has no issuer and no authorization flags")
 
-// ErrBadHolder reports an invalid holder account ID.
-var ErrBadHolder = errors.New("scan: invalid holder account ID")
-
-// ValidateHolder checks that id is a valid Stellar ed25519 public key suitable
-// for use as a holder account ID.
-func ValidateHolder(id string) error {
-	if !issuerRE.MatchString(id) {
-		return fmt.Errorf("%w: %q", ErrBadHolder, id)
-	}
-	return nil
-}
-
-// ParseAsset accepts the canonical CODE-ISSUER form and validates both halves.
+// ParseAsset accepts the canonical CODE-ISSUER form, the colon-separated
+// CODE:ISSUER form most Stellar tools print, and a paste-able stellar.expert
+// asset URL, and validates both halves of the identifier.
+//
+// Whichever spelling arrived, it is normalised to CODE-ISSUER before the halves
+// are validated, and the returned mechanics.Asset renders only as CODE-ISSUER
+// (mechanics.Asset.String). Every output downstream — the report, the evidence
+// lines, the attestation preimage — is built from that struct, never from the
+// user's raw argument, so the bytes hashed for "USDC:G…" and for the same
+// asset pasted as a stellar.expert URL are identical to the canonical input's.
+// The input's spelling never reaches the preimage.
 //
 // The one input with no CODE-ISSUER that is not an error of shape is the
 // native asset: "native" and "XLM" (any case) are recognised and refused with
@@ -70,6 +75,19 @@ func ValidateHolder(id string) error {
 // scan, nothing to attest. Every other separator-less input is ErrBadAsset.
 func ParseAsset(s string) (mechanics.Asset, error) {
 	s = strings.TrimSpace(s)
+	if looksLikeURL(s) {
+		canon := assetFromExplorerURL(s)
+		if canon == "" {
+			return mechanics.Asset{}, fmt.Errorf("%w: %q is not a stellar.expert asset URL (want …/asset/CODE-ISSUER)",
+				ErrBadAsset, s)
+		}
+		s = canon
+	}
+	// The colon-separated spelling: tools and docs print CODE:ISSUER, so a
+	// strict hyphen-only parser would turn a correct asset into a usage error.
+	// A URL scheme was consumed above, so the first remaining colon is the
+	// separator. Only the first: an issuer key never carries another.
+	s = strings.Replace(s, ":", "-", 1)
 	code, issuer, ok := strings.Cut(s, "-")
 	if !ok {
 		if isNativeName(s) {
@@ -104,6 +122,65 @@ func isNativeName(s string) bool {
 	}
 }
 
+// looksLikeURL reports whether s was pasted as a URL rather than typed as a
+// bare asset identifier: it carries a scheme, or it starts at the host people
+// paste from without one ("stellar.expert/…" survives a terminal that strips
+// the scheme).
+//
+// A URL spelling is routed to assetFromExplorerURL instead of being cut on a
+// hyphen: any other URL is refused with an explanation of the shape that was
+// wanted rather than misparsed into a plausible-looking asset.
+func looksLikeURL(s string) bool {
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "://") {
+		return true
+	}
+	return strings.HasPrefix(lower, "stellar.expert/") ||
+		strings.HasPrefix(lower, "www.stellar.expert/")
+}
+
+// assetFromExplorerURL returns the CODE-ISSUER segment of a stellar.expert
+// asset URL — https://stellar.expert/explorer/<network>/asset/CODE-ISSUER — or
+// "" when u is not such a URL.
+//
+// The <network> segment is deliberately not inspected: it says where the
+// explorer was browsing, not which ledger the scan reads. Network binding is
+// the scanner's job (#41) — resolveNetwork cross-checks Horizon against the
+// declared network — so accepting a testnet-namespace URL here cannot make a
+// pubnet scan attest a testnet fact; it only names the asset.
+//
+// Query strings and fragments are dropped, the host is matched
+// case-insensitively, and a trailing sequence suffix ("-1") on the identifier
+// is left for the caller's existing suffix handling.
+func assetFromExplorerURL(u string) string {
+	if i := strings.Index(u, "://"); i >= 0 {
+		u = u[i+3:]
+	}
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		u = u[:i]
+	}
+	host, path, ok := strings.Cut(u, "/")
+	if !ok {
+		return ""
+	}
+	switch strings.ToLower(host) {
+	case "stellar.expert", "www.stellar.expert":
+	default:
+		return ""
+	}
+	const marker = "/asset/"
+	i := strings.Index(path, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := path[i+len(marker):]
+	seg := rest
+	if j := strings.Index(rest, "/"); j >= 0 {
+		seg = rest[:j]
+	}
+	return seg
+}
+
 // Scanner fetches subject state and classifies it.
 type Scanner struct {
 	Horizon *horizon.Client
@@ -113,8 +190,31 @@ type Scanner struct {
 	// Lists fetches the configured SEP-0042 Stellar Asset Lists.
 	Lists *assetlist.Client
 
+	// RPC is the HTTP client used for Stellar RPC when a contract address
+	// (C…) input is resolved to its classic asset. Nil means a default client.
+	RPC *http.Client
+	// RPCURL is the Stellar RPC endpoint contract inputs are resolved
+	// through. Empty means ASSAY_RPC_URL, then the public endpoint for the
+	// scanned network (see DefaultRPCFor).
+	RPCURL string
+
 	// FetchTimeout bounds any single source fetch. Zero means DefaultFetchTimeout.
 	FetchTimeout time.Duration
+
+	// Now, when non-nil, replaces the scanner's own wall clock. Every
+	// timestamp the scanner stamps is read from it — the scan start, the
+	// ledger fetch completions, and each best-effort source's attempt time —
+	// so a test can pin that whole set and compare a rendered response
+	// against a committed golden file (see docs/api-versioning.md, "The
+	// golden scan response").
+	//
+	// Sources that stamp their own answers keep their own clocks: the
+	// StellarExpert client stamps curated answers with stellarexpert.Options.Now,
+	// and the sep1 fetcher stamps a resolved stellar.toml with time.Now. A
+	// golden render pins those directly on the client, the same way this
+	// field pins the scanner's. nil means time.Now().UTC(), which is what
+	// production leaves it as.
+	Now func() time.Time
 
 	// Network is the Stellar network the scan claims to read, named by the
 	// full network passphrase. It is stamped onto every Subject and bound
@@ -126,6 +226,18 @@ type Scanner struct {
 	// flags (#41), so a wrong or guessed network name is not a cosmetic
 	// mistake, it is a false attestation.
 	Network horizon.Network
+
+	// SACAdminRPC is the Soroban RPC endpoint used to read each asset's Stellar
+	// Asset Contract admin (#356). NewWithOptions seeds it from
+	// ASSAY_SAC_ADMIN_RPC_URL; the default rule is described below.
+	//
+	// When empty, the SDF testnet endpoint is used for a testnet scan and the
+	// lookup is skipped on pubnet: this repository does not publish a pubnet RPC
+	// endpoint it is willing to treat as authoritative, and the admin read is
+	// evidence only, so a skipped lookup is recorded rather than guessed. The
+	// skipped state is distinct from a failed fetch and from "the admin is the
+	// issuer".
+	SACAdminRPC string
 
 	// AssetListURLs are the curated lists consulted for every scan, in order.
 	//
@@ -158,6 +270,14 @@ type Options struct {
 	// re-fetches both curated sources. Use it when a stale answer would be
 	// unacceptable and the extra requests are affordable.
 	NoReputationCache bool
+
+	// AssetListTTL bounds how long a configured SEP-0042 list may be served
+	// from cache, measured from the fetch that produced it. A zero TTL disables
+	// list caching. Lists are large, change rarely and are re-fetched on every
+	// scan that configures them, so they are cached like the curated
+	// reputation answers; a hit keeps the list's original fetch time, which is
+	// what the report carries. See docs/caching.md.
+	AssetListTTL time.Duration
 }
 
 // DefaultOptions returns the production cache policy.
@@ -165,6 +285,7 @@ func DefaultOptions() Options {
 	return Options{
 		ReputationDirectoryTTL: stellarexpert.DefaultDirectoryTTL,
 		ReputationBlocklistTTL: stellarexpert.DefaultBlocklistTTL,
+		AssetListTTL:           assetlist.DefaultTTL,
 	}
 }
 
@@ -179,6 +300,10 @@ func New() *Scanner {
 // NewWithOptions returns a Scanner wired to the public production sources with
 // the given cache policy.
 //
+// The declared network follows the Horizon endpoint: an SDF host names its own
+// network, and any other host is taken to be pubnet unless the caller sets
+// Network.
+//
 // Two environment variables override the upstream endpoints, to let the
 // reproducibility job (and anyone debugging it) point a source at an
 // unreachable address and exercise the undetermined path without editing
@@ -191,7 +316,9 @@ func New() *Scanner {
 // pointing one at http://127.0.0.1:1 makes that source fail and the scan
 // report undetermined (or fail, for Horizon) rather than succeed.
 //
-// Only the reputation lookups are cached. Horizon is left uncached on purpose:
+// The reputation lookups and configured SEP-0042 lists are cached; each cached
+// answer keeps its original fetch time, and expiry always means a re-fetch.
+// Horizon is left uncached on purpose:
 // issuer authorization flags are the capability axis severity is derived from,
 // they can change in one ledger close (~5 s), and there is no retrieved-at
 // field in an attestation that could carry the age of a stale flag read. A TTL
@@ -199,13 +326,20 @@ func New() *Scanner {
 // long enough to save one would misstate the issuer's power. See
 // docs/caching.md.
 func NewWithOptions(opts Options) *Scanner {
+	hz := horizon.New(os.Getenv("ASSAY_HORIZON_URL"))
+	network := horizon.PublicNet
+	if served, err := hz.Network(); err == nil {
+		network = served
+	}
 	return &Scanner{
-		Horizon: horizon.New(os.Getenv("ASSAY_HORIZON_URL")),
-		Toml:    sep1.NewFetcher(),
-		Expert:  stellarexpert.NewWithOptions(os.Getenv("ASSAY_STELLAREXPERT_URL"), expertOptions(opts)),
-		Engine:  mechanics.NewEngine(),
-		Lists:   assetlist.New(),
-		Network: horizon.PublicNet,
+		Horizon:     hz,
+		Toml:        sep1.NewFetcher(),
+		Expert:      stellarexpert.NewWithOptions(os.Getenv("ASSAY_STELLAREXPERT_URL"), expertOptions(opts)),
+		Engine:      mechanics.NewEngine(),
+		Lists:       assetlist.NewWithOptions(assetlist.Options{TTL: opts.AssetListTTL}),
+		RPC:         &http.Client{Timeout: 15 * time.Second},
+		Network:     network,
+		SACAdminRPC: os.Getenv("ASSAY_SAC_ADMIN_RPC_URL"),
 	}
 }
 
@@ -219,6 +353,16 @@ func expertOptions(opts Options) stellarexpert.Options {
 		o.BlocklistTTL = 0
 	}
 	return o
+}
+
+// sep42Network converts a Stellar network passphrase to the short name used in
+// SEP-0042 asset list JSON ("public" or "testnet"). Any unknown passphrase maps
+// to "public" as the safer default.
+func sep42Network(n horizon.Network) string {
+	if n == horizon.TestNet {
+		return "testnet"
+	}
+	return "public"
 }
 
 // resolveNetwork decides which network a scan is on.
@@ -244,11 +388,36 @@ func (s *Scanner) resolveNetwork() (horizon.Network, error) {
 	}
 }
 
+// sacAdminRPC returns the Soroban RPC endpoint to read the SAC admin from, or
+// "" when none is configured for this network. See Scanner.SACAdminRPC for why
+// pubnet has no default.
+func (s *Scanner) sacAdminRPC(network horizon.Network) string {
+	if s.SACAdminRPC != "" {
+		return s.SACAdminRPC
+	}
+	if network == horizon.TestNet {
+		return sacadmin.DefaultTestnetURL
+	}
+	return ""
+}
+
 func (s *Scanner) fetchTimeout() time.Duration {
 	if s.FetchTimeout > 0 {
 		return s.FetchTimeout
 	}
 	return DefaultFetchTimeout
+}
+
+// now is the scanner's clock: the pinned one when a test installs Scanner.Now,
+// the host wall clock otherwise. Every timestamp the scanner itself records
+// during subject assembly goes through it, so one override fixes the whole
+// set — the only other time sources a golden render sees are the ones a source
+// client stamps on its own answers, which the golden test pins on the client.
+func (s *Scanner) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now().UTC()
 }
 
 // Subject fetches everything the checks need for one asset.
@@ -263,33 +432,79 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 	if err != nil {
 		return nil, err
 	}
-	sub := &mechanics.Subject{Asset: a, ScannedAt: time.Now().UTC(), Network: network}
+	sub := &mechanics.Subject{
+		Asset:      a,
+		ScannedAt:  s.now(),
+		Network:    network,
+		HorizonURL: s.Horizon.BaseURL,
+	}
 	timeout := s.fetchTimeout()
 
 	statCtx, cancelStat := context.WithTimeout(ctx, timeout)
 	stat, err := s.Horizon.Asset(statCtx, a.Code, a.Issuer)
 	cancelStat()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scan: fetch asset record: %w", err)
 	}
 	sub.Stat = stat
 	// Each fetch stamps its own completion time. Later temporal statements —
 	// how stale one source's answer was relative to another's — are only
 	// honest if the times were recorded per source, not reused from the scan
 	// start.
-	sub.StatFetchedAt = time.Now().UTC()
+	sub.StatFetchedAt = s.now()
+	if stat != nil {
+		sub.StatLedger = stat.LatestLedger
+	}
 
 	acctCtx, cancelAcct := context.WithTimeout(ctx, timeout)
 	issuer, err := s.Horizon.Account(acctCtx, a.Issuer)
 	cancelAcct()
 	if err != nil {
-		return nil, err
+		if errors.Is(err, horizon.ErrNotFound) {
+			// The issuer account has been merged: the /accounts endpoint returned
+			// 404. The asset record may still exist. Mark the subject so the
+			// capability check can report undetermined rather than treating the
+			// absence as a clean single-source read.
+			sub.IssuerMerged = true
+		} else {
+			return nil, fmt.Errorf("scan: fetch issuer account: %w", err)
+		}
+	} else {
+		sub.Issuer = issuer
+		sub.IssuerFetchedAt = s.now()
+		if issuer != nil {
+			sub.IssuerLedger = issuer.LatestLedger
+		}
 	}
-	sub.Issuer = issuer
-	sub.IssuerFetchedAt = time.Now().UTC()
 
 	var (
 		wg sync.WaitGroup
+
+		// The SAC admin (#356) is fetched alongside the reputation lookups. It is
+		// evidence only, so every failure — no endpoint configured, an RPC error,
+		// an unreadable entry — is recorded on the subject and never fails the
+		// scan. "Skipped" and "failed" stay distinct from "the admin is the
+		// issuer".
+		sacAdmin            string
+		sacAdminErr         string
+		sacAdminSkipped     string
+		sacAdminURL         string
+		sacAdminAttemptedAt time.Time
+		sacAdminFetchedAt   time.Time
+		sacAdminLedger      int64
+
+		// StellarExpert's asset metadata is fetched best-effort alongside the
+		// other post-account lookups. A network drop is recorded on the subject
+		// as an undetermined fetch — the scan itself never fails, and the
+		// reputation check reports the gap as undetermined rather than as a
+		// clean source. The rating is attributed evidence only: it can add a
+		// statement to the report but is never consulted by the upward-only
+		// severity rules.
+		expertAssetURL         string
+		expertAssetVal         *stellarexpert.Asset
+		expertAssetErr         string
+		expertAssetAttemptedAt time.Time
+		expertAssetFetchedAt   time.Time
 
 		tomlDoc         *sep1.Doc
 		tomlErr         string
@@ -310,6 +525,33 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 		dirURL       string
 	)
 
+	sacAddr, sacAddrErr := sac.Address(a.Code, a.Issuer, string(network))
+	switch {
+	case sacAddrErr != nil:
+		sacAdminErr = "derive SAC address: " + sacAddrErr.Error()
+	case s.sacAdminRPC(network) == "":
+		sacAdminSkipped = "no Soroban RPC endpoint is configured for " + string(network) +
+			"; the SAC admin was not read (set ASSAY_SAC_ADMIN_RPC_URL)"
+	default:
+		sacAdminURL = s.sacAdminRPC(network)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sacCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			sacAdminAttemptedAt = s.now()
+			admin, err := sacadmin.New(sacAdminURL).Admin(sacCtx, sacAddr)
+			if err != nil {
+				// This is not an SEP-1-style HTTP status, so the raw error is
+				// recorded rather than flattened through CanonicalFailure.
+				sacAdminErr = err.Error()
+				return
+			}
+			sacAdmin = admin
+			sacAdminFetchedAt = s.now()
+		}()
+	}
+
 	// Canonicalise the issuer's free-text home_domain once, here, so that
 	// every consumer of the string agrees on which domain is being named:
 	// the requested stellar.toml URL, the redirect policy (pinned to the
@@ -325,7 +567,7 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 			defer wg.Done()
 			tomlCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			attempted := time.Now().UTC()
+			attempted := s.now()
 			doc, err := s.Toml.Fetch(tomlCtx, domain)
 			if err != nil {
 				tomlErr = sep1.CanonicalFailure(err)
@@ -348,7 +590,7 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 			defer wg.Done()
 			blockedCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			attempted := time.Now().UTC()
+			attempted := s.now()
 			blocked, err := s.Expert.BlockedDomain(blockedCtx, domain)
 			blockedAttAt = attempted
 			if err != nil {
@@ -372,7 +614,7 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 		defer wg.Done()
 		dirCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		attempted := time.Now().UTC()
+		attempted := s.now()
 		entry, err := s.Expert.Directory(dirCtx, a.Issuer)
 		dirAttAt = attempted
 		if err != nil {
@@ -384,7 +626,44 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 		}
 	}()
 
+	// The asset endpoint is keyed on the asset itself, so it is always asked —
+	// unlike the domain-keyed lookups above, which need a home_domain. It runs
+	// with the rest of the concurrent group so that a slow or dead
+	// StellarExpert cannot serialise another fetch's timeout onto the scan.
+	expertAssetURL = s.Expert.AssetURLForNetwork(a.Code, a.Issuer, string(network))
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		expertAssetAttemptedAt = s.now()
+		expertCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		expertAsset, err := s.Expert.Asset(expertCtx, a.Code, a.Issuer, string(network))
+		if err != nil {
+			// The drop is recorded and the scan moves on: this source is
+			// best-effort evidence, never a reason to fail a scan.
+			expertAssetErr = sep1.CanonicalFailure(err)
+			return
+		}
+		expertAssetVal = expertAsset
+		expertAssetFetchedAt = s.now()
+	}()
+
 	wg.Wait()
+
+	sub.SACAddress = sacAddr
+	sub.SACAdmin = sacAdmin
+	sub.SACAdminErr = sacAdminErr
+	sub.SACAdminSkipped = sacAdminSkipped
+	sub.SACAdminURL = sacAdminURL
+	sub.SACAdminAttemptedAt = sacAdminAttemptedAt
+	sub.SACAdminFetchedAt = sacAdminFetchedAt
+	sub.SACAdminLedger = sacAdminLedger
+
+	sub.ExpertAssetURL = expertAssetURL
+	sub.ExpertAsset = expertAssetVal
+	sub.ExpertAssetErr = expertAssetErr
+	sub.ExpertAssetAttemptedAt = expertAssetAttemptedAt
+	sub.ExpertAssetFetchedAt = expertAssetFetchedAt
 
 	sub.TomlURL = tomlURL
 	sub.Toml = tomlDoc
@@ -435,7 +714,7 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 			lists = assetlist.New()
 		}
 		for _, listURL := range s.AssetListURLs {
-			attempted := time.Now().UTC()
+			attempted := s.now()
 			list, err := lists.Fetch(ctx, listURL)
 			if err != nil {
 				sub.AssetLists = append(sub.AssetLists, mechanics.AssetListSignal{
@@ -454,6 +733,14 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 				FetchedAt:   list.FetchedAt,
 				AttemptedAt: attempted,
 			}
+			// A list whose declared network differs from the scan's is evidence
+			// about a different ledger: a pubnet listing must not count as
+			// evidence about a testnet asset and vice versa (#593).
+			if list.Network != "" && list.Network != sep42Network(network) {
+				sig.Err = "list network " + list.Network + " does not match scan network " + sep42Network(network) + "; not applicable"
+				sub.AssetLists = append(sub.AssetLists, sig)
+				continue
+			}
 			// Match on the classic pair, and on the asset's contract address as
 			// a second key: a list may publish either, and Horizon reports the
 			// SAC on the asset record we already hold.
@@ -470,11 +757,31 @@ func (s *Scanner) Subject(ctx context.Context, a mechanics.Asset) (*mechanics.Su
 
 // Scan fetches and classifies an asset.
 func (s *Scanner) Scan(ctx context.Context, a mechanics.Asset) (*mechanics.Report, error) {
+	rep, _, err := s.ScanWithSubject(ctx, a)
+	return rep, err
+}
+
+// ScanWithSubject fetches and classifies an asset, returning both the report
+// and the Subject it was built from.
+//
+// The Subject is the scanner's own primary reading — the two Horizon flag
+// copies the differential check compares against a second ledger route. A
+// caller that only needs the report should use Scan; this exists so a
+// verification that also performs the differential read does not fetch the
+// asset twice and cannot compare the independent reading against a different
+// snapshot than the one the report describes.
+func (s *Scanner) ScanWithSubject(ctx context.Context, a mechanics.Asset) (*mechanics.Report, *mechanics.Subject, error) {
+	recorder := clockskew.NewRecorder()
+	ctx = clockskew.WithRecorder(ctx, recorder)
 	sub, err := s.Subject(ctx, a)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return bindScanner(s.Engine.Run(ctx, sub))
+	rep, err := bindScanner(s.Engine.Run(ctx, sub))
+	if rep != nil {
+		rep.ClockSkews = recorder.Observations()
+	}
+	return rep, sub, err
 }
 
 // bindScanner marks a report produced by a real scan as scanner-bound, so its
@@ -491,6 +798,9 @@ func (s *Scanner) Scan(ctx context.Context, a mechanics.Asset) (*mechanics.Repor
 func bindScanner(rep *mechanics.Report, err error) (*mechanics.Report, error) {
 	if rep != nil {
 		rep.ScannerBound = true
+		// The build that produced the report, outside the evidence preimage
+		// so hashes stay stable (#764).
+		rep.ScannerVersion = version.Report()
 	}
 	return rep, err
 }
@@ -506,21 +816,46 @@ func (s *Scanner) SubjectWithHolder(ctx context.Context, a mechanics.Asset, hold
 	if holder == "" {
 		return sub, nil
 	}
-	sub.Holder = holder
+	// A C… holder is a contract: its balance is a SAC storage entry read over
+	// RPC, not a Horizon trustline (issue #619).
+	if IsContractHolder(holder) {
+		s.fillContractHolder(ctx, sub, a, holder)
+		return sub, nil
+	}
+	// An M… holder is a virtual account: it has no ledger entry, so the
+	// trustline lookup has to be made against the base G… account. The
+	// original address and its multiplexing id are kept on the Subject so the
+	// report can say the resolution happened rather than presenting a trustline
+	// for one address under another address's name (issue #410). Callers that
+	// reach here through the API or CLI have already had the identifier
+	// validated; the error path exists so a programmatic caller gets the same
+	// refusal instead of a lookup against a malformed address.
+	base, muxedID, muxed, err := ParseHolder(holder)
+	if err != nil {
+		return nil, err
+	}
+	sub.Holder = base
+	if muxed {
+		sub.HolderMuxed = holder
+		sub.HolderMuxedID = muxedID
+	}
 	tlCtx, cancel := context.WithTimeout(ctx, s.fetchTimeout())
 	defer cancel()
-	tl, err := s.Horizon.Trustline(tlCtx, holder, a.Code, a.Issuer)
+	tl, err := s.Horizon.Trustline(tlCtx, base, a.Code, a.Issuer)
 	if errors.Is(err, horizon.ErrNotFound) {
 		// Holder does not hold the asset; HolderTrustline stays nil with no
 		// error. The source did answer — "not listed" — so this records a
 		// completion time, not an attempt time.
-		sub.HolderFetchedAt = time.Now().UTC()
+		sub.HolderFetchedAt = s.now()
 	} else if err != nil {
 		sub.HolderTrustlineErr = sep1.CanonicalFailure(err)
-		sub.HolderAttemptedAt = time.Now().UTC()
+		sub.HolderAttemptedAt = s.now()
 	} else {
 		sub.HolderTrustline = tl
-		sub.HolderFetchedAt = time.Now().UTC()
+		sub.HolderFetchedAt = s.now()
+		if tl != nil {
+			sub.HolderLedger = tl.LatestLedger
+		}
 	}
 	return sub, nil
 }
@@ -529,14 +864,23 @@ func (s *Scanner) SubjectWithHolder(ctx context.Context, a mechanics.Asset, hold
 // trustline analysis when holder is non-empty. When holder is empty the result
 // is byte-identical to Scan.
 func (s *Scanner) ScanWithHolder(ctx context.Context, a mechanics.Asset, holder string) (*mechanics.Report, error) {
+	recorder := clockskew.NewRecorder()
+	ctx = clockskew.WithRecorder(ctx, recorder)
 	sub, err := s.SubjectWithHolder(ctx, a, holder)
 	if err != nil {
 		return nil, err
 	}
 	eng := s.Engine
 	if holder != "" {
-		eng = &mechanics.Engine{Checks: append([]mechanics.Check{}, s.Engine.Checks...)}
+		eng = &mechanics.Engine{
+			Checks:               append([]mechanics.Check{}, s.Engine.Checks...),
+			AllowPartialCheckSet: s.Engine.AllowPartialCheckSet,
+		}
 		eng.Checks = append(eng.Checks, mechanics.TrustlineCheck{})
 	}
-	return bindScanner(eng.Run(ctx, sub))
+	rep, err := bindScanner(eng.Run(ctx, sub))
+	if rep != nil {
+		rep.ClockSkews = recorder.Observations()
+	}
+	return rep, err
 }

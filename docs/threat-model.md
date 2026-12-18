@@ -61,7 +61,7 @@ why the read is fail-closed.
 | Actor | What they control | What they can do to Assay |
 | --- | --- | --- |
 | **Asset issuer** | The authorization flags on their own account, their `home_domain`, the `stellar.toml` at that domain | Change the facts an attestation describes after it is written; publish a `home_domain` pointing anywhere; put hostile strings in `stellar.toml` and directory fields |
-| **Attester key holder** | The admin key, and therefore every write | Attest anything for any asset, overwrite, revoke, or stop writing. A compromise is indistinguishable from honest use on-chain |
+| **Attester key holder** | The admin key, and therefore every write | Attest anything for any asset, overwrite, revoke, stop writing, or transfer the admin role via `transfer_admin`. A compromise is indistinguishable from honest use on-chain |
 | **StellarExpert** (and the SEP-0037 directory) | The curated directory entries and the blocked-domain list | Escalate an asset to `critical`; withdraw a listing that previously escalated one; go dark |
 | **Domain operator** | Whatever the issuer's `home_domain` resolves to — **including one an attacker controls** | Serve a hostile or oversized `stellar.toml`; stall a fetch; lie about which asset it issues |
 | **Consuming contract** (the gate) | Its own call: which SAC address, which threshold or mask, which `max_age_secs` | Read the wrong asset, pass the wrong policy, or mishandle `None` |
@@ -172,10 +172,20 @@ severity — reputation moved an asset *down*, which
   served by the history API ([history.md](history.md)), and `internal/temporal`
   reports capability and evidence changes between consecutive scans. A consumer
   that needs to know an asset *was* escalated can see that it was.
+- A fall caused by a withdrawn listing is **typed and attributed**, not left to
+  an evidence diff: `Transition.Deescalation` is emitted exactly when final
+  severity falls and names the consumed source whose claim withdrew
+  ([transitions.md](transitions.md#de-escalation)). It is held by
+  `TestDeescalationWithdrawnListing` and the committed sequence
+  `TestSequencesProduceExpectedTransitions/seq7-withdrawn-listing` in
+  `internal/temporal`, including the blocklist-cleared shape
+  (`TestDeescalationBlocklistCleared`) and the case where no source's evidence
+  records the withdrawal, which is reported as *unexplained* rather than as a
+  confirmed retraction.
 
 Residual risk accepted, pending implementation: a consumer reading only the
-current attestation sees the lower level with no indication that it was ever
-higher. [docs/ever-escalated-marker.md](ever-escalated-marker.md) records the
+current attestation — without the history API — sees the lower level with no
+indication that it was ever higher. [docs/ever-escalated-marker.md](ever-escalated-marker.md) records the
 design decision — a stored, monotone maximum historical severity exposed through
 a read-only entrypoint — which closes the gap by letting a gate refuse assets
 that were once critical. Implementation is held for sign-off on that design;
@@ -298,7 +308,7 @@ The `revoke` event is what lets an indexer notice.
 transaction resource limits and measured rather than guessed; a longer vector
 returns `BatchTooLarge` and writes nothing rather than truncating. The binding
 limit is the transaction's contract-event budget, not its fee
-([contract-interface.md](contract-interface.md#the-cap-and-why-it-is-50)).
+([contract-interface.md](contract-interface.md#the-cap-and-why-it-is-30)).
 A caller cannot make one call cost unbounded work, and cannot half-apply a batch
 to leave an inconsistent view.
 
@@ -314,6 +324,33 @@ used as one; `revoke` is how an attestation is taken back. The behaviour is
 pinned by `read_after_archival_returns_original_attestation` and recorded in
 [deployment.md](deployment.md#entry-lifetime).
 
+#### 14. Permanent takeover via the pending-admin window (`transfer_admin`)
+
+**Verdict: accepted risk; mitigated by rotation procedures and visibility.**
+
+On any instance built from source with two-step admin transfer, an attacker who
+compromises the current admin key can invoke `transfer_admin(attacker_address)`
+and immediately call `accept_admin()` as the attacker to seize the admin role
+permanently before the operator discovers the compromise.
+
+Unlike attack class 1 (where a key compromise causes false attestations), admin
+takeover causes a permanent loss of contract control:
+- The legitimate operator's key is stripped of write authority (`attest`, `revoke`,
+  and `transfer_admin` all fail with unauthorized caller errors).
+- The attacker becomes the sole authorized attester and cannot be removed through
+  contract calls.
+- Once admin-transfer events exist, indexers and monitoring can detect
+  `transfer_admin` invocations. In the interim, consumers and drift tooling can
+  read `admin()` and `pending_admin()` ([#321](https://github.com/use-assay/Assay/issues/321))
+  to detect unauthorized changes.
+
+**Response procedure:** As documented in [attester-key.md](attester-key.md#response-to-compromise),
+the operator must never attempt to "reclaim" a compromised registry in place. The
+recovery procedure is identical to key loss: deploy a clean registry, initialize it
+to a fresh key, re-attest legitimate assets, redeploy the gate, and mark the
+compromised contract superseded in [deployment.md](deployment.md). A planned
+handshake rotation is for healthy keys, not for active compromise.
+
 ### Out of scope
 
 | Attack | Why it is out of scope |
@@ -326,7 +363,7 @@ pinned by `read_after_archival_returns_original_attestation` and recorded in
 | Testnet resets | Testnet is periodically reset and removes all state. Recorded in [deployment.md](deployment.md) |
 | MEV, front-running, or order flow around a gated action | The gate answers "is this asset safe to hold"; it says nothing about the terms of the trade that follows |
 | Reputation data accuracy | Consumed and attributed, not curated. Report it upstream |
-| Denial of service against Assay's own HTTP API | Pre-1.0 and not deployed as a service. Missing timeouts or unbounded reads in the fetch layer *are* in scope ([SECURITY.md](../SECURITY.md)) |
+| Denial of service against Assay's own HTTP API | Pre-1.0 and not deployed as a service; [public-instance.md](public-instance.md) records the decision not to host one. Missing timeouts or unbounded reads in the fetch layer *are* in scope ([SECURITY.md](../SECURITY.md)). Hosting a public instance would move API DoS in scope |
 
 ## Trust assumptions a reader should check
 

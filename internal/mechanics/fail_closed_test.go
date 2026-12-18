@@ -26,6 +26,7 @@ type errCheck struct{}
 
 func (errCheck) ID() string       { return "failing-check" }
 func (errCheck) Describe() string { return "always fails" }
+func (errCheck) Inputs() []string { return nil }
 func (errCheck) Run(context.Context, *mechanics.Subject) (mechanics.Finding, error) {
 	return mechanics.Finding{}, errors.New("failing-check: source unreachable")
 }
@@ -35,7 +36,7 @@ func (errCheck) Run(context.Context, *mechanics.Subject) (mechanics.Finding, err
 // the rest would read as complete to every consumer — the exact shape of the
 // #23/#25 bugs one level down.
 func TestFailClosedEngineCheckErrorProducesNoReport(t *testing.T) {
-	eng := mechanics.Engine{Checks: []mechanics.Check{errCheck{}}}
+	eng := mechanics.Engine{Checks: []mechanics.Check{errCheck{}}, AllowPartialCheckSet: true}
 	rep, err := eng.Run(context.Background(), subject(nil))
 	if err == nil {
 		t.Fatal("Engine.Run accepted a check error and produced a report")
@@ -120,7 +121,7 @@ func TestFailClosedFlagDisagreementResolvesAgainstTheHolder(t *testing.T) {
 	s := subject(func(s *mechanics.Subject) {
 		// The asset record says the issuer can claw back; the account record
 		// (stale or wrong) says nothing. The issuer can claw back.
-		s.Stat.Flags = horizon.Flags{AuthClawbackEnabled: true}
+		s.Stat.Flags = horizon.Flags{AuthClawbackEnabled: true, AuthRevocable: true}
 		s.Issuer.Flags = horizon.Flags{}
 	})
 	rep := run(t, s)

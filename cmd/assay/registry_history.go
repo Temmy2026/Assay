@@ -6,17 +6,18 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
+	"github.com/use-assay/assay/internal/registry"
+	"github.com/use-assay/assay/internal/sac"
 	"github.com/use-assay/assay/internal/scan"
 )
 
@@ -34,8 +35,6 @@ import (
 // that gap is never silent.
 
 const (
-	defaultRegistry = "CBK4FBIHMDTXCUPE4E3ZDVSFJSCY5FJETTKNIQPN4LFJIKKIBLKIXQ73"
-	defaultRPC      = "https://soroban-testnet.stellar.org"
 	eventsPageLimit = 200
 )
 
@@ -46,6 +45,7 @@ type registryEvent struct {
 	Kind      string            `json:"kind"`
 	TxHash    string            `json:"tx_hash"`
 	Fields    map[string]uint64 `json:"fields"`
+	HexFields map[string]string `json:"hex_fields,omitempty"`
 	EventID   string            `json:"id"`
 	AssetAddr string            `json:"asset"`
 }
@@ -76,11 +76,11 @@ type rpcError struct {
 func rpcCall(ctx context.Context, client *http.Client, url, method string, params any, out any) error {
 	body, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: 1, Method: method, Params: params})
 	if err != nil {
-		return err
+		return fmt.Errorf("%s: encode request: %w", method, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fmt.Errorf("%s: build request: %w", method, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
@@ -101,7 +101,10 @@ func rpcCall(ctx context.Context, client *http.Client, url, method string, param
 	if env.Error != nil {
 		return fmt.Errorf("%s: rpc error %d: %s", method, env.Error.Code, env.Error.Message)
 	}
-	return json.Unmarshal(env.Result, out)
+	if err := json.Unmarshal(env.Result, out); err != nil {
+		return fmt.Errorf("%s: decode result: %w", method, err)
+	}
+	return nil
 }
 
 type rpcEvent struct {
@@ -196,23 +199,24 @@ func decodeRegistryEvent(e rpcEvent, sac string) (registryEvent, error) {
 	if err != nil {
 		return registryEvent{}, fmt.Errorf("value: %w", err)
 	}
-	fields, err := xdrSymbolMap(val)
+	fields, hexFields, err := xdrSymbolMap(val)
 	if err != nil {
 		return registryEvent{}, fmt.Errorf("value: %w", err)
 	}
 	return registryEvent{
 		Ledger: e.Ledger, ClosedAt: e.ClosedAt, Kind: kind, TxHash: e.TxHash,
-		Fields: fields, EventID: e.ID, AssetAddr: sac,
+		Fields: fields, HexFields: hexFields, EventID: e.ID, AssetAddr: sac,
 	}, nil
 }
 
 // --- the little XDR this command needs: a Symbol, a contract Address and a
-// Map<Symbol, u32|u64>. Nothing else is accepted, so a changed event shape
+// Map<Symbol, u32|u64|Bytes>. Nothing else is accepted, so a changed event shape
 // fails loudly instead of printing a wrong history.
 
 const (
 	scvU32     = 3
 	scvU64     = 5
+	scvBytes   = 13
 	scvMap     = 17
 	scvAddress = 18
 	scvSymbol  = 15
@@ -229,49 +233,63 @@ func xdrSymbol(b []byte) (string, error) {
 	return string(b[8 : 8+n]), nil
 }
 
-func xdrSymbolMap(b []byte) (map[string]uint64, error) {
+// xdrSymbolMap decodes an event data map into its integer fields and its
+// byte-string fields, the latter rendered as lowercase hex.
+func xdrSymbolMap(b []byte) (map[string]uint64, map[string]string, error) {
 	if len(b) < 12 || binary.BigEndian.Uint32(b) != scvMap {
-		return nil, errors.New("not a map")
+		return nil, nil, errors.New("not a map")
 	}
 	if binary.BigEndian.Uint32(b[4:]) != 1 {
-		return nil, errors.New("map is absent")
+		return nil, nil, errors.New("map is absent")
 	}
 	count := int(binary.BigEndian.Uint32(b[8:]))
 	off := 12
 	out := make(map[string]uint64, count)
+	hexOut := make(map[string]string)
 	for i := 0; i < count; i++ {
 		if off+8 > len(b) || binary.BigEndian.Uint32(b[off:]) != scvSymbol {
-			return nil, errors.New("map key is not a symbol")
+			return nil, nil, errors.New("map key is not a symbol")
 		}
 		n := int(binary.BigEndian.Uint32(b[off+4:]))
 		padded := (n + 3) &^ 3
 		if n < 0 || off+8+padded > len(b) {
-			return nil, errors.New("truncated map key")
+			return nil, nil, errors.New("truncated map key")
 		}
 		key := string(b[off+8 : off+8+n])
 		off += 8 + padded
 
 		if off+4 > len(b) {
-			return nil, errors.New("truncated map value")
+			return nil, nil, errors.New("truncated map value")
 		}
 		switch binary.BigEndian.Uint32(b[off:]) {
 		case scvU32:
 			if off+8 > len(b) {
-				return nil, errors.New("truncated u32")
+				return nil, nil, errors.New("truncated u32")
 			}
 			out[key] = uint64(binary.BigEndian.Uint32(b[off+4:]))
 			off += 8
 		case scvU64:
 			if off+12 > len(b) {
-				return nil, errors.New("truncated u64")
+				return nil, nil, errors.New("truncated u64")
 			}
 			out[key] = binary.BigEndian.Uint64(b[off+4:])
 			off += 12
+		case scvBytes:
+			if off+8 > len(b) {
+				return nil, nil, errors.New("truncated bytes")
+			}
+			size := int(binary.BigEndian.Uint32(b[off+4:]))
+			pad := (size + 3) &^ 3
+			if size < 0 || pad < size || off+8+pad > len(b) || off+8+pad < off {
+				return nil, nil, errors.New("truncated bytes")
+			}
+			hexOut[key] = hex.EncodeToString(b[off+8 : off+8+size])
+			off += 8 + pad
 		default:
-			return nil, fmt.Errorf("field %q has an unsupported type", key)
+			return nil, nil, fmt.Errorf("field %q has an unsupported type", key)
 		}
 	}
-	return out, nil
+	return out, hexOut, nil
 }
 
 // scAddressContract returns the base64 XDR of an ScVal address holding the
@@ -281,7 +299,7 @@ func scAddressContract(strkey string) (string, error) {
 	if err != nil || len(raw) != 35 || raw[0] != 2<<3 {
 		return "", fmt.Errorf("invalid contract address %q", strkey)
 	}
-	if crc16(raw[:33]) != binary.LittleEndian.Uint16(raw[33:]) {
+	if sac.CRC16(raw[:33]) != binary.LittleEndian.Uint16(raw[33:]) {
 		return "", fmt.Errorf("invalid contract address %q: bad checksum", strkey)
 	}
 	buf := make([]byte, 0, 40)
@@ -291,60 +309,39 @@ func scAddressContract(strkey string) (string, error) {
 	return base64.StdEncoding.EncodeToString(buf), nil
 }
 
-// crc16 is CRC16-XMODEM, the checksum Stellar strkeys carry.
-func crc16(data []byte) uint16 {
-	var crc uint16
-	for _, b := range data {
-		crc ^= uint16(b) << 8
-		for i := 0; i < 8; i++ {
-			if crc&0x8000 != 0 {
-				crc = crc<<1 ^ 0x1021
-			} else {
-				crc <<= 1
-			}
-		}
-	}
-	return crc
-}
-
-// stellarSACID derives an asset's SAC address through the stellar CLI, as
-// `assay verify` does. It is a variable so tests do not need the CLI.
-var stellarSACID = func(code, issuer, network string) (string, error) {
-	out, err := exec.Command("stellar", "contract", "id", "asset",
-		"--asset", code+":"+issuer, "--network", network).Output()
-	if err != nil {
-		return "", fmt.Errorf("derive SAC id: %w", err)
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
 func runRegistryHistory(args []string, d commandDeps) error {
-	fs := flag.NewFlagSet("registry-history", flag.ContinueOnError)
-	rpcURL := fs.String("rpc", envOr("ASSAY_RPC_URL", defaultRPC), "Soroban RPC endpoint (env ASSAY_RPC_URL)")
-	registry := fs.String("contract", envOr("ASSAY_CONTRACT_ID", defaultRegistry), "registry contract id (env ASSAY_CONTRACT_ID)")
+	fs := newFlagSet("registry-history")
+	registryRPC := fs.String("registry-rpc", envOr("ASSAY_RPC_URL", registry.DefaultRPCURL), "Soroban RPC endpoint for the registry (env ASSAY_RPC_URL)")
+	rpcURL := fs.String("rpc", "", "alias for -registry-rpc")
+	contract := fs.String("contract", envOr("ASSAY_CONTRACT_ID", registry.DefaultContractID), "registry contract id (env ASSAY_CONTRACT_ID)")
 	network := fs.String("network", envOr("ASSAY_NETWORK", "testnet"), "network used to derive the SAC id (env ASSAY_NETWORK)")
 	asJSON := fs.Bool("json", false, "print the history as JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("registry-history takes exactly one asset (CODE-ISSUER or a C... SAC address)")
+		return usagef("registry-history takes exactly one asset (CODE-ISSUER or a C... SAC address)")
 	}
 
-	sac := fs.Arg(0)
-	if !strings.HasPrefix(sac, "C") || strings.Contains(sac, "-") {
-		asset, err := scan.ParseAsset(sac)
+	effectiveRPC := *registryRPC
+	if *rpcURL != "" {
+		effectiveRPC = *rpcURL
+	}
+
+	sacAddr := fs.Arg(0)
+	if !strings.HasPrefix(sacAddr, "C") || strings.Contains(sacAddr, "-") {
+		asset, err := scan.ParseAsset(sacAddr)
 		if err != nil {
-			return err
+			return fmt.Errorf("registry-history: %w", err)
 		}
-		if sac, err = stellarSACID(asset.Code, asset.Issuer, *network); err != nil {
-			return err
+		if sacAddr, err = sac.Address(asset.Code, asset.Issuer, sac.Passphrase(*network)); err != nil {
+			return fmt.Errorf("registry-history: %w", err)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	h, err := fetchRegistryHistory(ctx, &http.Client{Timeout: 30 * time.Second}, *rpcURL, *registry, sac)
+	h, err := fetchRegistryHistory(ctx, &http.Client{Timeout: 30 * time.Second}, effectiveRPC, *contract, sacAddr)
 	if err != nil {
 		return err
 	}
@@ -352,7 +349,10 @@ func runRegistryHistory(args []string, d commandDeps) error {
 	if *asJSON {
 		enc := json.NewEncoder(d.stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(h)
+		if err := enc.Encode(h); err != nil {
+			return fmt.Errorf("registry-history: write: %w", err)
+		}
+		return nil
 	}
 	printRegistryHistory(d.stdout, h)
 	return nil
@@ -373,9 +373,20 @@ func printRegistryHistory(w io.Writer, h *registryHistory) {
 				e.ClosedAt, e.Ledger, e.Fields["revoked_at"], e.TxHash)
 			continue
 		}
-		_, _ = fmt.Fprintf(w, "%s  ledger %d  attest  severity=%d flags=%d attested_at=%d  tx %s\n",
-			e.ClosedAt, e.Ledger, e.Fields["severity"], e.Fields["flags"], e.Fields["attested_at"], e.TxHash)
+		_, _ = fmt.Fprintf(w, "%s  ledger %d  attest  severity=%d flags=%d attested_at=%d%s  tx %s\n",
+			e.ClosedAt, e.Ledger, e.Fields["severity"], e.Fields["flags"], e.Fields["attested_at"], evidenceSuffix(e), e.TxHash)
 	}
+}
+
+// evidenceSuffix renders the evidence commitment an attest event carries.
+// Events from registries built before interface version 5 have none, and
+// print nothing rather than a zero that would read as a real value.
+func evidenceSuffix(e registryEvent) string {
+	hash := e.HexFields["evidence_hash"]
+	if hash == "" {
+		return ""
+	}
+	return fmt.Sprintf(" preimage_version=%d evidence_hash=%s", e.Fields["preimage_version"], hash)
 }
 
 func envOr(key, def string) string {

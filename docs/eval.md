@@ -11,9 +11,15 @@ Run it with `make test`. The eval is `TestEval` (aggregate) and
 `TestEvalPerCheck` (per check) in
 [`internal/mechanics/eval_test.go`](../internal/mechanics/eval_test.go); both
 run from fixtures with no network access, so a result cannot drift because a
-third-party API had a bad day. Their labels live in one place,
-[`internal/eval`](../internal/eval), so the aggregate and per-check
-expectations cannot describe different runs.
+third-party API had a bad day. Their labels come from each subject's
+`metadata.json` (see [Subject metadata](#subject-metadata)) and are loaded in
+one place by [`internal/eval`](../internal/eval), so the aggregate and
+per-check expectations cannot describe different runs.
+
+The offline `cmd/eval` command also prints each subject's manifest capture date
+and age in days. Captures older than 90 days are marked `STALE`, making the
+re-capture warning visible alongside the evaluation output; this is a reminder
+to review the source state, not a change to the fixture's recorded verdict.
 
 ## The labelled set
 
@@ -33,6 +39,57 @@ with provenance recorded in
 | `DOGE` (reputation outage) | **degraded** | The same real scam as the row above, captured with the StellarExpert directory unavailable. Neither legitimate nor trap: the correct answer is **undetermined**, and the subject exists so a source outage can never again be reported as a clean result (issue #23). |
 | `VELO` (no domain) | legitimate | An issuer account with no `home_domain` at all — the field is absent from the ledger record. Nothing was ever claimed, so accountability must be `unknown` rather than `unverified`, and severity must stay `clear` (#3). |
 | `synthetic-redirect-off-host` | **synthetic** | A home_domain whose stellar.toml redirects to an unrelated host, which the redirect rule refuses. The eval pins that accountability is unverified and the report names the refused host (#380). |
+| `synthetic-auth-required-gating` | **synthetic** | The issuer uses `auth_required` to gate trustlines. Base severity is `low` from the flag alone; domain verification still passes, so accountability is `verified`. Closes the coverage gap noted in this document (#376). |
+| `synthetic-code-claimed-different-issuer` | **synthetic** | The issuer's home_domain publishes a stellar.toml that claims the same asset code under a different issuer. The reciprocity rule refuses the code-only match and accountability is `unverified` (#379). |
+
+## Subject metadata
+
+Every corpus subject carries a `metadata.json` beside its fixtures — source
+URLs, a capture date per file, the expected verdict, and the `why` — and it is
+the only place the eval's expectations live. `eval.Corpus` reads these files;
+no label is written in Go code. The parse is strict in both directions: a
+subject whose metadata is missing or malformed fails the whole eval (#112),
+because an expectation that cannot be stated must not be guessed.
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | `1`. Any other value is refused, so a future layout change fails loudly instead of misparsing the fields it kept. |
+| `subject` | Must equal the directory name, so a copied file cannot label the wrong subject. |
+| `why` | What the subject proves. Printed on failure, so a maintainer learns what they broke rather than only seeing a number move. |
+| `network` | Optional, default `pubnet`. `testnet` marks a subject whose fixtures were captured from testnet; any other value is rejected. The runner picks the matching scanner (`Scanners.Pubnet` / `Scanners.Testnet` in `internal/eval`) and sets the testnet passphrase on the Subject so checks and evidence URLs follow that chain (#751). Three testnet subjects — `testnet-usdc-circle`, `testnet-komunitin-auth-required`, `testnet-no-home-domain` — run offline from recordings captured on 2026-12-18. |
+| `files[]` | One entry per fixture file: `file`, the `url` it was captured from, and the `captured` date (UTC, `YYYY-MM-DD`). `note` carries qualifiers — an abridged payload, a constructed error marker, a derived synthetic file. The list must match the directory exactly: a listed file that does not exist, or a fixture file that is not listed, fails the load, so a re-capture cannot leave stale provenance behind. |
+| `expected.state` | `valid` — the verdict below is stated and enforced. `unknown` — the verdict is genuinely uncertain, so no verdict fields may accompany the state; the subject stays in the corpus marked unknown, and verdict comparisons skip it rather than guessing. |
+| `expected.base`, `expected.severity` | `clear`, `low`, `medium`, `high` or `critical`, parsed by the same strict parser reports use. |
+| `expected.escalated` | Whether reputation escalation is expected to fire. |
+| `expected.undetermined` | Whether the whole report is expected to be a partial answer. |
+| `expected.accountability` | `unknown`, `unverified` or `verified`. |
+| `expected.checks` | Per-check labels keyed by check ID: `severity` (required for a determined check), `escalation`, and `mechanics` by ledger name (`auth_revocable`, `blocklisted`, …). A check that could not conclude is `{"undetermined": true}` and may carry nothing else — an undetermined finding makes no severity claim. |
+
+The three states the loader enforces:
+
+- **valid** — metadata with dates, URLs and an expected verdict: the normal case.
+- **unknown** — a verdict that is genuinely uncertain is marked as such in the
+  metadata rather than given a guessed label. No current subject is unknown;
+  `TestCorpusMarksUnknownVerdictInsteadOfGuessing` pins the behaviour.
+- **missing** — a fixture without metadata fails the eval, so fixtures and
+  labels cannot drift apart (`TestCorpusFailsOnMissingMetadata`).
+
+Corpus membership itself — the list of subject directories — lives in
+`subjectDirs` in [`internal/eval/corpus.go`](../internal/eval/corpus.go); a
+directory with metadata that is not in the list is not a labelled subject.
+
+Every directory under `internal/mechanics/testdata` must be either a labelled
+subject or an entry in `manifest.json`'s `regression_fixtures` list, which gives
+regression-only fixtures an explicit purpose. `internal/fixtures` test coverage
+rejects unaccounted directories, field drift between a subject's manifest entry
+and `metadata.json`, and missing provenance matches. This keeps the dataset
+index, eval labels, and human provenance index synchronized.
+
+Two other machine-readable records sit beside these files and are unchanged:
+`manifest.json` is the dataset card (licence, labels, one capture date per
+subject), and [`PROVENANCE.md`](../internal/mechanics/testdata/PROVENANCE.md)
+is the human index of where each capture came from. `metadata.json` is the
+eval's contract: per-file provenance plus the verdict the eval enforces.
 
 ## Results
 
@@ -51,6 +108,8 @@ row on each test run, so the table cannot drift from the code without a red test
 | doge-reputation-outage | `DOGE` | clear | **clear** | false | **true** | unverified | `domain_unverified` |
 | velo-no-home-domain | `VELO` | clear | **clear** | false | **true** | unknown | `domain_unverified` |
 | synthetic-redirect-off-host | `SYNTHETIC` | clear | **clear** | false | false | unverified | `domain_unverified` |
+| synthetic-auth-required-gating | `SYNTHETIC` | low | **low** | false | false | verified | `auth_required` |
+| synthetic-code-claimed-different-issuer | `SYNTHETIC` | clear | **clear** | false | false | unverified | `domain_unverified` |
 
 The `doge-reputation-outage` row is the point of the `Undetermined` column: its
 severity is the capability floor, exactly as if nothing were wrong, and the
@@ -295,6 +354,29 @@ A fixture should carry at most one of a source's three states. If a payload and
 its error marker are both present, the payload wins, matching the existing
 `stellar.toml` precedence.
 
+Each subject directory also holds its `metadata.json`, which records those
+files with their source URLs and capture dates alongside the expected verdict
+— see [Subject metadata](#subject-metadata).
+
+## Release artifact
+
+Every tagged release publishes `eval-dataset-vX.Y.Z.tar.gz` alongside the
+scanner binary. The archive contains the full contents of
+`internal/mechanics/testdata` — fixtures, `manifest.json`, `PROVENANCE.md`,
+and the dataset `LICENSE` — unpacked under an `eval-dataset/` root.
+
+Its SHA-256 checksum is recorded in `assay.sha256` on the same release, so a
+consumer can verify the download before citing any fixture:
+
+```sh
+# Verify the binary and the dataset together
+sha256sum -c assay.sha256
+```
+
+The `LICENSE` inside the archive is CC-BY-4.0, covering the fixture metadata
+only; Assay source code remains Apache-2.0 and upstream payloads remain
+subject to their providers' terms.
+
 ## Cross-version comparison
 
 Any change to a check can move verdicts, and pass/fail against fixed
@@ -368,20 +450,21 @@ mean the code is wrong. The label itself may be incorrect:
   (for example, a domain that was once malicious may now be clean).
 
 Before assuming the classifier is wrong, check the fixture against the
-live source and review the provenance in
-[`internal/mechanics/testdata/PROVENANCE.md`](../internal/mechanics/testdata/PROVENANCE.md).
-If the label needs correction, see the label change process in the
-dataset labeling section below.
+live source, the provenance in
+[`internal/mechanics/testdata/PROVENANCE.md`](../internal/mechanics/testdata/PROVENANCE.md),
+and the expected verdict in the subject's `metadata.json`. If the label needs
+correction, see the label change process in the dataset labeling section
+below.
 
 ## Coverage gaps
 
 Stated plainly, because an eval that hides its gaps is marketing.
 
-- **Ten subjects, eight assets.** Enough to pin the judgment boundaries, not
+- **Twelve subjects, eight assets.** Enough to pin the judgment boundaries, not
   enough for a statistical claim. No precision/recall numbers are quoted,
-  because ten subjects cannot support them. (`DOGE` appears twice: once as
-  the live trap, once as the reputation-outage variant; `synthetic-redirect-off-host`
-  is a synthetic fixture for redirect policy refusal.)
+  because twelve subjects cannot support them. (`DOGE` appears twice: once as
+  the live trap, once as the reputation-outage variant; `synthetic-*` are
+  synthetic fixtures for specific edge cases.)
 - **~~No legitimately-clawback-enabled asset~~ Closed 2026-09-27.**
   `USDZ-GAKTLPC4ZV37SSCITQ5IS5AQ4WPF4CF4VZJQPPAROSGXMYOATF5U6XPR` (Zeam Money)
   is now in the set as `usdz-clawback-regulated`: clawback-capable, reciprocal
@@ -391,10 +474,18 @@ Stated plainly, because an eval that hides its gaps is marketing.
   measurement the model's central claim rests on. Fixture provenance and the
   independent-verification evidence are in
   [`internal/mechanics/testdata/PROVENANCE.md`](../internal/mechanics/testdata/PROVENANCE.md).
-- **Trap coverage still narrow.** The set has no subject exercising
-  `auth_required` as a gating mechanism, and no subject with all four
-  authorization flags set. Adding those needs live traps that actually
-  exhibit those shapes; the two current traps (`BERKSHIRE`, `DOGE`) do not.
+- **~~auth_required gating~~ Closed 2026-11-22.** `synthetic-auth-required-gating`
+  is now in the set: `auth_required` only, verified domain, clean reputation.
+  Base severity is `low` from the flag alone, and accountability is `verified`.
+  Labelled synthetic; see that directory's README for why a live subject was not
+  used (#376).
+- **~~No reciprocal-claim impersonation case~~ Closed 2026-11-22.**
+  `synthetic-code-claimed-different-issuer` is now in the set: the issuer's
+  home_domain publishes a toml that claims the same asset code under a
+  different issuer. The reciprocity rule refuses the code-only match and
+  accountability is `unverified` (#379).
+- **Trap coverage still narrow.** No subject with all four authorization flags
+  set. Adding that needs a live or synthetic fixture with all four set at once.
 - **No frozen-trustline case.** Nothing exercises assets with unauthorized
   trustlines, where a freeze has actually been used rather than merely enabled.
 - **Fixtures are a snapshot.** Issuers can change flags. Fixtures pin the
@@ -408,9 +499,14 @@ Stated plainly, because an eval that hides its gaps is marketing.
    failed at capture time, write its error marker (`directory.err`,
    `blocked.err`) instead of omitting the file, so a later reader can tell an
    outage from a source that was never consulted.
-2. Add a case to `TestEval` with the expected base, final, escalation, and
-   accountability — and a `why` string stating what the case proves. The `why`
-   is printed on failure, so a future maintainer learns what they broke.
+2. Write the subject's `metadata.json`: every fixture file with its source URL
+   and capture date, the expected base, final, escalation, undetermined and
+   accountability values, the per-check labels, and a `why` stating what the
+   case proves. The `why` is printed on failure, so a future maintainer learns
+   what they broke. Then add the directory to `subjectDirs` in
+   [`internal/eval/corpus.go`](../internal/eval/corpus.go). The eval fails
+   until the metadata exists — a subject without it has no expectation to run
+   against ([Subject metadata](#subject-metadata)).
 3. Every new check must add at least one subject that trips it **and** one with
    the same mechanics legitimately that must not be over-flagged.
 
@@ -419,9 +515,12 @@ to have a check is that it knows when that is fine.
 
 ## Dataset labeling and refresh
 
-The machine-readable record for this set is
-[`internal/mechanics/testdata/manifest.json`](../internal/mechanics/testdata/manifest.json).
-The fixture metadata is CC-BY-4.0 under the dataset directory's
+The machine-readable records for this set are
+[`internal/mechanics/testdata/manifest.json`](../internal/mechanics/testdata/manifest.json)
+— the dataset card: licence, labels, source URLs and one capture date per
+subject — and each subject's `metadata.json`, the eval's label contract
+([Subject metadata](#subject-metadata)). The fixture metadata is CC-BY-4.0
+under the dataset directory's
 [`LICENSE`](../internal/mechanics/testdata/LICENSE); Assay source code remains
 Apache-2.0 and upstream payloads remain subject to their providers' terms.
 
@@ -447,15 +546,18 @@ Apache-2.0 and upstream payloads remain subject to their providers' terms.
 ### Point-in-time refresh pipeline
 
 1. Re-fetch the URLs recorded for a subject and record one UTC capture date for
-  the refresh. `make refresh-fixture SUBJECT=<dir>` does this from the URLs in
-  `PROVENANCE.md`, prints the diff for review, and updates the capture date in
-  both `PROVENANCE.md` and the manifest. A source that fails aborts before
-  anything is written, so a fixture is never left partial.
+   the refresh. `make refresh-fixture SUBJECT=<dir>` does this from the URLs in
+   `PROVENANCE.md`, prints the diff for review, and updates the capture date in
+   both `PROVENANCE.md` and the manifest. A source that fails aborts before
+   anything is written, so a fixture is never left partial. Move the same
+   dates into the subject's `metadata.json` — the loader requires the file
+   list to match the directory, but only a reviewer can see that a date moved.
 2. Store only payloads whose current provider terms permit redistribution. For
   uncertain StellarExpert or issuer material, retain the URL and derived
   annotation rather than adding a new raw copy.
-3. Rebuild the expected labels and metrics from the captured files, update the
-  manifest atomically, and run `make test`.
+3. Rebuild the expected labels in each subject's `metadata.json` and the
+   metrics from the captured files, update the manifest atomically, and run
+   `make test`.
 4. Review the diff for source attribution, update `PROVENANCE.md`, and publish a
   new manifest version. Never overwrite an old capture without preserving its
   date and provenance.
@@ -465,7 +567,24 @@ Apache-2.0 and upstream payloads remain subject to their providers' terms.
 A disputed label is not silently edited. Open a correction with the fixture
 name, disputed field, evidence URL, observed date, and proposed replacement.
 After review, preserve the original annotation in the change history, update
-the manifest and provenance together, add or adjust the evaluation assertion,
-and record the reason for the correction. A disagreement without sufficient
-evidence remains `unresolved` in the correction record and is excluded from
-claims about model accuracy.
+the subject's `metadata.json`, the manifest and provenance together, add or
+adjust the evaluation assertion, and record the reason for the correction. A
+disagreement without sufficient evidence remains `unresolved` in the
+correction record and is excluded from claims about model accuracy.
+
+## Release artifact
+
+Each tagged release publishes `eval-dataset.tar.gz` and its SHA-256
+checksum as release assets. The archive contains the full contents of
+`internal/mechanics/testdata/` — fixtures, `manifest.json`, `PROVENANCE.md`,
+and `LICENSE` — so the dataset can be cited and reused without cloning the
+repository.
+
+```
+eval-dataset.tar.gz
+eval-dataset.tar.gz.sha256
+```
+
+The dataset is licensed under Creative Commons Attribution 4.0 (see
+`LICENSE` inside the archive). The checksum is SHA-256 of the gzip stream,
+computed by `sha256sum` and reproduced verbatim in the `.sha256` file.

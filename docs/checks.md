@@ -14,6 +14,7 @@ nowhere to put one.
 type Check interface {
     ID() string
     Describe() string
+    Inputs() []string // Subject fields the check reads
     Run(ctx context.Context, s *Subject) (Finding, error)
 }
 ```
@@ -35,6 +36,15 @@ issuer can actually do.
 
 `auth_immutable` is not scored here: whether the flag set can still change is a
 separate, first-class finding — see [`mutability`](#mutability).
+
+**The SAC admin (#356).** The asset's Stellar Asset Contract has an admin that
+defaults to the issuer and can be moved with `set_admin` (CAP-46-06). When it has
+moved off the issuer, this finding states that fact, names the admin, and cites
+the contract instance read — as evidence only. It never changes severity: the
+power still exists only when the issuer flags grant it, and a contract admin's
+logic is not something the scanner can verify. The fact is stated only when the
+admin has moved, so the `evidence_hash` of an asset whose admin never changed
+does not move. See [the severity model](severity-model.md#the-sac-admin-is-evidence-not-a-severity-input).
 
 ### The two copies of the flags
 
@@ -82,6 +92,13 @@ not a live capture, because no disagreeing asset has ever been observed.
 existing holder is exposed (clawback is inherited at trustline creation, so this
 answers the prospective question only); or anything about who the issuer is.
 
+If either Horizon copy reports `auth_clawback_enabled=true` without
+`auth_revocable=true`, the combination is impossible under
+[CAP-0035](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0035.md).
+It is treated as a broken, lagging, or hostile source fault rather than scored:
+the capability finding is undetermined, its reasoning names the bad copy, and
+the asset and issuer-account URLs are both cited.
+
 ## `mutability`
 
 **Concludes:** whether the issuer's authorization flag set can still change.
@@ -90,7 +107,7 @@ answers the prospective question only); or anything about who the issuer is.
 `auth_immutable` is not a power over holders, so it is deliberately not a
 severity level — see [the severity model](severity-model.md). Its meaning is
 conditional, and this check reports the condition rather than folding it into a
-number. There are three states, each with its own reasoning:
+number. There are four states, each with its own reasoning:
 
 - **Locked with no dangerous flags** — a durable safety property. Because the
   flag set can never change, `auth_revocable` and `auth_clawback_enabled` can
@@ -100,19 +117,30 @@ number. There are three states, each with its own reasoning:
   given up, because `AUTH_IMMUTABLE_FLAG` cannot be cleared once set (CAP-0035
   makes all `AUTH_*` flags read-only). Locking does not make the power safer; it
   removes any future in which the issuer relinquishes it.
-- **Not locked** — the issuer may add freeze or confiscation later. Under
-  CAP-0035 a flag added later does not reach trustlines that already exist, but
-  it applies to any trustline opened after the change. This is the state a
-  prospective holder wants surfaced, because it is the one where today's `clear`
-  is not a durable answer.
+- **Locked by signers** — the same durability reached without
+  `auth_immutable`. The issuer account has master key weight 0, no other signer
+  carrying weight, and a non-zero medium threshold, so no operation can be
+  authorized: in particular `set_options`, which is how both signers and issuer
+  flags change. A locked issuer that already holds freeze or clawback keeps it;
+  one that holds neither can never gain them. This state does **not** set the
+  `auth_immutable` mechanic bit, because that bit is the ledger's record that
+  the flag itself is set — the report must not claim a flag the issuer does not
+  hold. Like every mutability state, it never changes severity (#359).
+- **Not locked** — the issuer may add freeze or confiscation later. Adding
+  `auth_revocable` would immediately allow the issuer to freeze existing
+  trustlines; existing holders are exposed as soon as the flag is set. Adding
+  `auth_clawback_enabled` under CAP-0035 applies only to trustlines opened after
+  the change and does not reach trustlines that already exist. Either way this is
+  the state a prospective holder wants surfaced, because it is the one where
+  today's `clear` is not a durable answer.
 
-**Flag source.** The check reads the issuer flags from the same Horizon
-`/assets` record the `capability` check derives severity from, so the two
-findings cannot disagree about the flag set. `auth_immutable` is also carried on
-the issuer `/accounts` record; that is a second ingestion path Assay does not yet
-reconcile, and taking the `/assets` record here keeps this finding consistent
-with the severity reported beside it. The gap is recorded in
-[the attestation run](attestation-run.md#what-the-checks-can-get-wrong).
+**Flag and signer source.** The check reads the issuer flags from the same
+reconciled set the `capability` check derives severity from, so the two findings
+cannot disagree about the flag set. For the signer-locked state it also reads
+the issuer's `/accounts` record: the `thresholds` object and the `signers`
+array. When a record does not publish them, the check says so and does not claim
+a signer lock it never read — an absent `signers` array is not the same fact as
+an empty one.
 
 **No evidence.** The flag read is already attributed by the `capability`
 finding's Horizon evidence. `evidence_hash` is a SHA-256 over a **sorted list**
@@ -145,12 +173,26 @@ would let any domain claim any asset — the exact impersonation this check
 exists to catch — so both must match.
 
 Two states are decided before any toml is fetched. **No `home_domain` at all**
-means nobody has claimed the asset: accountability is `unknown`, and the
-reasoning says so plainly — an absent claim is not a failed one. **A
-`home_domain` that disagrees with the curated directory's `domain`** is
-reported as `unverified` with both claims attributed to their source and URL,
-because a holder cannot tell a benign brand migration from an impersonation
-setup while the two sources simply contradict each other.
+means nobody has claimed the asset: accountability is `unknown` with reason
+`no_home_domain`, and the reasoning says so plainly — an absent claim is not a
+failed one. **A `home_domain` that disagrees with the curated directory's
+`domain`** is reported as `unverified` with reason `mismatch`, with both claims
+attributed to their source and URL, because a holder cannot tell a benign brand
+migration from an impersonation setup while the two sources simply contradict
+each other.
+
+Once a toml is in play, the split is reported in `accountability_reason`, so a
+consumer switching on the JSON fields can tell the cases apart without reading
+the reasoning text:
+
+- `fetch_failed` — the toml could not be read (HTTP failure, DNS failure, or a
+  host-policy refusal). "We could not check" is not "this is fine".
+- `not_claimed` — the toml resolved but does not list this code and issuer. The
+  domain has not claimed the asset.
+- `mismatch` — the advertised `home_domain` and the curated directory's
+  `domain` disagree about who claims the asset.
+- `no_home_domain` — the issuer advertises no `home_domain`; accountability is
+  `unknown`, not `unverified`, because there was no claim to test.
 
 Verification failures are reported verbatim, including the HTTP status. "We
 could not check" and "this is fine" are different answers and must never render
@@ -212,6 +254,31 @@ acceptable cost.
 **Exceeding the bound, or a refused cross-host redirect, is an error naming the
 final host** — not a silent 404 and not a claim. A document served by a
 disallowed host is never treated as this domain's claim.
+
+### A document that names another network
+
+SEP-0001 lets a toml declare which network its currencies belong to
+(`NETWORK_PASSPHRASE`). When the scan is bound to a network and the document
+declares a different one, the finding carries an attributed evidence entry
+quoting both values, and nothing else changes.
+
+The reason it is reported at all is the one network binding already rests on:
+the same CODE-ISSUER exists independently on every network, with different
+flags and different balances. A document that declares the testnet passphrase
+while the scan read pubnet is stale, published for another network, or
+impersonating an issuer — worth surfacing in every case, and attributable to
+the document the same way every other issuer claim is: source, URL, retrieval
+time.
+
+The reason it moves nothing else is the same discipline every field here
+follows. Severity stays capability-only; an issuer can neither buy nor lose a
+level through a passphrase. Accountability was settled by the reciprocity
+test, not by this field. And absence is not a mismatch: the key is optional,
+a document that declares it has made a claim, and only a claimed value can be
+contradicted — so a toml that omits it, or a scan that was never bound to a
+network, contributes no evidence, and the evidence bytes — and therefore
+`evidence_hash` — are unchanged for every report without a declared
+contradiction.
 
 **Cannot conclude:** that a verified issuer is honest. It establishes that a
 named party has published a claim, nothing more. A scammer can register a domain

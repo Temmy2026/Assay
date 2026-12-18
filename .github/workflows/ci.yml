@@ -13,13 +13,13 @@ jobs:
     name: Go
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Pinned to the module's own version rather than `stable`. When
       # `stable` moved to Go 1.27, golangci-lint v2.12.2 (built with 1.26)
       # panicked type-checking the newer standard library, and this check
       # failed on every push for reasons unrelated to the code under test.
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -59,6 +59,12 @@ jobs:
       - name: test reproducibility script
         run: make test-reproducibility
 
+      - name: test attestation run record
+        run: make test-attest-run
+
+      - name: test Stellar CLI version guard
+        run: make test-stellar-cli-version
+
       # Tests must pass without network access: every check is a pure function
       # over fixtures captured under internal/*/testdata.
       #
@@ -66,7 +72,7 @@ jobs:
       # The default bash shell runs with pipefail, so tee does not hide a
       # failing test.
       - name: test
-        run: go test -race -covermode=atomic -coverprofile=coverage.out ./... 2>&1 | tee go-test.log
+        run: go test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./... 2>&1 | tee go-test.log
 
       # Per-package coverage, in the log and in the job summary. It reports and
       # does not gate: there is no threshold (#130). It also sends nothing to a
@@ -78,7 +84,11 @@ jobs:
       - name: coverage report
         if: ${{ !cancelled() && hashFiles('go-test.log') != '' }}
         run: |
-          report=$(./scripts/coverage-report.sh go-test.log coverage.out)
+          if ! report=$(./scripts/coverage-report.sh go-test.log coverage.out 2>&1); then
+            echo "::warning title=Go coverage::Coverage report unavailable because the test run produced no usable coverage data."
+            printf '%s\n' "$report"
+            exit 0
+          fi
           printf '%s\n' "$report"
           {
             echo "### Go coverage"
@@ -88,7 +98,7 @@ jobs:
 
       - name: upload coverage profile
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-profile
           path: coverage.out
@@ -126,7 +136,10 @@ jobs:
   # only, no race detector, no coverage, no matrix for the rest of the module.
   # Explicit versions rather than `stable`: setup-go resolves `stable` to a
   # moving target, which is the same trap the main job's go-version-file pin
-  # avoids for golangci-lint.
+  # avoids for golangci-lint. The `1.26.x` leg uses check-latest below: the
+  # hosted runner cache can otherwise keep serving an older patch (1.26.9)
+  # after the floor in go.mod moves to a newer one (1.26.10), which would make
+  # this leg test a toolchain that cannot even build the module.
   attest-reproducibility:
     name: attest on Go ${{ matrix.go-version }}
     needs: go-versions
@@ -135,11 +148,12 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.go-versions.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
+          check-latest: true
           cache: true
 
       # Pure functions over committed fixtures under internal/attest/testdata:
@@ -156,6 +170,74 @@ jobs:
       # every PR. This comment exists so the absence is a recorded decision
       # rather than an oversight.
 
+  # Every fuzz target runs for a short fixed budget on every push and PR
+  # (issue #293). Fuzzing is only useful if it happens without someone
+  # remembering to run it; the seed corpus alone is exercised by the main test
+  # job, but new mutations are what find new panics. Targets are discovered
+  # rather than hard-coded, so adding a Fuzz* test anywhere gets CI coverage
+  # without editing this workflow again. A failure does not stop the remaining
+  # targets: one artifact should contain every crasher a run produced.
+  #
+  # The per-target budget is 20s. The job is capped at 5 minutes, which keeps
+  # even a run with several targets from slowing every PR. Longer exploration
+  # stays manual: go test ./<pkg> -run '^$' -fuzz '^FuzzName$' -fuzztime 10m.
+  fuzz:
+    name: Fuzz (short)
+    runs-on: ubuntu-latest
+    # 11 targets x 20s plus a per-target instrumented build already takes
+    # ~285-315s, so a 5-minute limit cancelled the job on runner jitter alone.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: fuzz every target for 20s
+        run: |
+          set -uo pipefail
+          failed=0
+          found=0
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            targets="$(go test "$pkg" -list '^Fuzz' 2>/dev/null | grep -E '^Fuzz' || true)"
+            [ -n "$targets" ] || continue
+            while IFS= read -r target; do
+              [ -n "$target" ] || continue
+              found=$((found + 1))
+              echo "::group::fuzz $target ($pkg)"
+              if ! go test "$pkg" -run '^$' -fuzz "^${target}$" -fuzztime 20s; then
+                failed=1
+              fi
+              echo "::endgroup::"
+            done <<< "$targets"
+          done < <(go list ./...)
+
+          if [ "$found" -eq 0 ]; then
+            echo "::warning title=Fuzz::No fuzz targets found in the module; add a Fuzz* test to make this job meaningful."
+          else
+            echo "Ran $found fuzz target(s) for 20s each."
+          fi
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+      # The Go fuzzer writes new crashers under the package's testdata/fuzz
+      # directory. Upload whatever exists even when the fuzz step failed, and
+      # even when no crasher was found (if-no-files-found: ignore), so a red
+      # run always leaves the reproducer available for download.
+      - name: upload crashers
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers
+          path: |
+            **/testdata/fuzz/**
+          if-no-files-found: ignore
+          retention-days: 14
+
   # The encoding has been reimplemented by hand from the specification twice,
   # and both times the mistake was invisible until someone compared hashes.
   # This job runs a second implementation (scripts/preimage_encoder.py, written
@@ -170,9 +252,9 @@ jobs:
     name: Independent preimage encoder
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -196,9 +278,9 @@ jobs:
     name: Reproducible build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -223,20 +305,38 @@ jobs:
           fi
           echo "::notice title=Reproducible build::Both builds of $(git rev-parse HEAD) hash identically."
 
+  # clients/ts/assay.d.ts is generated from openapi.yaml and committed so a
+  # TypeScript consumer can import it without running a generator. This job
+  # regenerates it with the pinned openapi-typescript version and fails when
+  # the committed file is stale, so a spec change cannot land without the
+  # matching types.
+  types:
+    name: TypeScript types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: regenerate and compare types
+        run: |
+          make types
+          if ! git diff --exit-code -- clients/ts/assay.d.ts; then
+            echo "::error title=TypeScript types::clients/ts/assay.d.ts is stale; run 'make types' and commit the result."
+            exit 1
+          fi
+
   lint:
     name: golangci-lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Pinned to the module's own version rather than `stable`. When
       # `stable` moved to Go 1.27, golangci-lint v2.12.2 (built with 1.26)
       # panicked type-checking the newer standard library, and this check
       # failed on every push for reasons unrelated to the code under test.
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.12.2
 
@@ -244,9 +344,140 @@ jobs:
     name: ShellCheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: lint shell scripts
         run: find . -type f \( -name '*.sh' -o -name '*.bash' \) -not -path './.git/*' -print0 | xargs -0 shellcheck -S warning
+
+  workflows:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Every `uses:` must be a full commit SHA (#602). Tags and branches are
+      # mutable upstream; Dependabot's github-actions updates keep SHAs current.
+      - name: action references are pinned
+        run: scripts/check-action-pins.sh
+
+      # A released actionlint binary, verified against the checksum published
+      # with that release, rather than an action that would itself need trust.
+      # Its shellcheck integration is off: run: blocks are not yet held to it,
+      # and the ShellCheck job covers the scripts they call.
+      - name: actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${tarball}"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color -shellcheck= -pyflakes=
+
+  # examples/systemd/assay.service is documented in docs/serving.md as passing
+  # systemd-analyze verify; this job keeps that claim true. verify checks that
+  # ExecStart's binary exists, so the job builds and installs it first.
+  systemd-unit:
+    name: systemd unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: build and install assay
+        run: |
+          go build -o assay ./cmd/assay
+          sudo install -m 0755 assay /usr/local/bin/assay
+      - name: systemd-analyze verify
+        run: |
+          sudo install -m 0644 examples/systemd/assay.service /etc/systemd/system/assay.service
+          sudo systemd-analyze verify /etc/systemd/system/assay.service
+
+  # Translations under docs/i18n/ record the English commit they were made
+  # from. This job lists any that have fallen behind (a warning annotation on
+  # a PR that touches its English source) and fails when docs/i18n/README.md
+  # and a translation's own note disagree. It reads history back to the
+  # recorded commit, so this job alone checks out with fetch-depth: 0.
+  translations:
+    name: Translations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: test the translation check
+        run: make test-check-translations
+
+      - name: check translations
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            ./scripts/check-translations.sh --changed-since "origin/$BASE_REF"
+          else
+            ./scripts/check-translations.sh
+          fi
+
+  # A container is the usual way someone evaluates a service. This job proves
+  # the image builds from a clean checkout, runs as non-root, answers /healthz,
+  # and serves a fixture-free API endpoint without a Go toolchain on the host.
+  container:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: build the image
+        run: docker build --pull -t assay:ci .
+
+      - name: assert the image runs as non-root
+        run: |
+          user="$(docker inspect --format '{{.Config.User}}' assay:ci)"
+          if [ "$user" != "65532:65532" ]; then
+            echo "::error::image user is '${user}', want 65532:65532"
+            exit 1
+          fi
+
+      - name: smoke check
+        run: |
+          set -eu
+          docker run -d --name assay-ci -p 18080:8080 assay:ci
+          cleanup() { docker logs assay-ci || true; docker rm -f assay-ci || true; }
+          trap cleanup EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          body="$(curl -fsS http://127.0.0.1:18080/healthz)"
+          if [ "$body" != "ok" ]; then
+            echo "::error::/healthz body is '${body}', want 'ok'"
+            exit 1
+          fi
+
+          # Fixture-free: history reads only the local store, so this answers
+          # without Horizon, StellarExpert, or any scan fixture.
+          history="$(curl -fsS 'http://127.0.0.1:18080/api/v1/history?asset=USDC-GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')"
+          if ! printf '%s' "$history" | grep -q '"state": "missing"'; then
+            echo "::error::/api/v1/history did not return the empty-history state"
+            printf '%s\n' "$history"
+            exit 1
+          fi
+
+          # The version endpoint the embedded UI checks before rendering.
+          meta="$(curl -fsS http://127.0.0.1:18080/api/v1/meta)"
+          if ! printf '%s' "$meta" | grep -q '"schema_version": 1'; then
+            echo "::error::/api/v1/meta did not report the expected schema version"
+            printf '%s\n' "$meta"
+            exit 1
+          fi
 
   contract:
     name: Soroban contract
@@ -255,7 +486,18 @@ jobs:
       run:
         working-directory: assay-contracts
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: install stellar CLI
+        run: |
+          set -eu
+          version=28.1.0
+          archive="stellar-cli-${version}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSLO "https://github.com/stellar/stellar-cli/releases/download/v${version}/${archive}"
+          echo "c1680deee94301d33ada7a17f98411e642a4248c727afbd2e43050d345746462  ${archive}" | sha256sum -c -
+          tar -xzf "$archive"
+          sudo install -m 0755 stellar /usr/local/bin/stellar
+          stellar --version
 
       # The toolchain is pinned in assay-contracts/rust-toolchain.toml, which is
       # this job's default working directory. `rustup toolchain install` reads
@@ -286,6 +528,21 @@ jobs:
 
       - name: cargo test
         run: cargo test --locked
+
+      - name: check wasm size
+        run: |
+          set +e
+          ../scripts/check-wasm-size.sh 2>&1 | tee wasm-size.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "### Contract wasm size"
+            echo
+            echo '```'
+            cat wasm-size.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       - name: check contract test snapshots
         run: |
@@ -327,7 +584,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -335,11 +592,16 @@ jobs:
         run: ./scripts/check-codeowners.sh
 
       - name: check maintainer-owned paths
+        env:
+          # The gate's test-vector digest rule accepts an explicit maintainer
+          # label as an alternative to a PreimageVersion bump (#286), so the
+          # PR's labels travel with the invocation.
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
         run: |
           BASE=$(git merge-base origin/${{ github.base_ref }} ${{ github.event.pull_request.head.sha }})
 
           set +e
-          out=$(./scripts/merge-gate.sh "$BASE" ${{ github.event.pull_request.head.sha }} 2>&1)
+          out=$(MERGE_GATE_LABELS="$PR_LABELS" ./scripts/merge-gate.sh "$BASE" ${{ github.event.pull_request.head.sha }} 2>&1)
           rc=$?
           set -e
 

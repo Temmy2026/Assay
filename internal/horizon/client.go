@@ -10,13 +10,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/use-assay/assay/internal/clockskew"
 )
 
 // DefaultURL is the public Horizon instance for pubnet.
 const DefaultURL = "https://horizon.stellar.org"
+
+// DefaultTestnetURL is the public Horizon instance for testnet.
+const DefaultTestnetURL = "https://horizon-testnet.stellar.org"
 
 // ErrNotFound reports that Horizon has no record of the asset or account.
 var ErrNotFound = errors.New("horizon: not found")
@@ -55,6 +63,28 @@ const (
 	TestNet Network = "Test SDF Network ; September 2015"
 )
 
+// ParseNetwork reads an operator's choice of network: "pubnet" (also
+// "public" or "mainnet"), "testnet", or either network's full passphrase.
+func ParseNetwork(name string) (Network, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "pubnet", "public", "mainnet", strings.ToLower(string(PublicNet)):
+		return PublicNet, nil
+	case "testnet", strings.ToLower(string(TestNet)):
+		return TestNet, nil
+	default:
+		return "", fmt.Errorf("%w: %q is not pubnet or testnet", ErrUnknownNetwork, name)
+	}
+}
+
+// DefaultURLFor is the SDF Horizon instance serving n: testnet's for TestNet,
+// pubnet's otherwise.
+func DefaultURLFor(n Network) string {
+	if n == TestNet {
+		return DefaultTestnetURL
+	}
+	return DefaultURL
+}
+
 // NetworkFor names the network a Horizon base URL serves.
 //
 // Only the SDF-operated hosts are recognized. Any other host — a mirror, a
@@ -85,7 +115,13 @@ func NetworkFor(baseURL string) (Network, error) {
 // URL, so it is the one component positioned to answer; see NetworkFor for
 // why an unknown host is an error rather than a default.
 func (c *Client) Network() (Network, error) {
-	return NetworkFor(c.BaseURL)
+	var baseURL string
+	if len(c.BaseURLs) > 0 {
+		baseURL = c.BaseURLs[0]
+	} else {
+		baseURL = c.BaseURL
+	}
+	return NetworkFor(baseURL)
 }
 
 // Version is the tool version that every outbound client reports in its
@@ -110,6 +146,62 @@ type Flags struct {
 	AuthClawbackEnabled bool `json:"auth_clawback_enabled"`
 }
 
+// UnmarshalJSON decodes a Horizon flags object, refusing a partial one.
+//
+// Horizon always publishes all four authorization flags. Decoded into plain
+// bools, a flag the response omitted would be indistinguishable from a false
+// one — and a silently-false auth_clawback_enabled or auth_revocable turns a
+// malformed response into a wrong capability reading, which is precisely the
+// failure the severity model cannot survive. So a flags object missing any of
+// the four keys, or carrying anything but a boolean, is a decode error: a
+// complete flag set or an error, never a half-populated one.
+func (f *Flags) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("horizon: flags: %w", err)
+	}
+	var out Flags
+	for _, field := range []struct {
+		key string
+		dst *bool
+	}{
+		{"auth_required", &out.AuthRequired},
+		{"auth_revocable", &out.AuthRevocable},
+		{"auth_immutable", &out.AuthImmutable},
+		{"auth_clawback_enabled", &out.AuthClawbackEnabled},
+	} {
+		v, ok := raw[field.key]
+		if !ok {
+			return fmt.Errorf("horizon: flags object carries no %s", field.key)
+		}
+		if err := json.Unmarshal(v, field.dst); err != nil {
+			return fmt.Errorf("horizon: flags %s: %w", field.key, err)
+		}
+	}
+	*f = out
+	return nil
+}
+
+// requireFlagsObject refuses a record whose flags key is absent.
+//
+// encoding/json skips a field whose key is missing, so a record with no
+// `flags` at all would decode to an all-false flag set without ever invoking
+// Flags.UnmarshalJSON — the same silent false a partial flags object would
+// produce, from the other direction. Presence is checked here; completeness
+// inside the object is Flags.UnmarshalJSON's job.
+func requireFlagsObject(b []byte) error {
+	var probe struct {
+		Flags json.RawMessage `json:"flags"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return fmt.Errorf("horizon: decode record: %w", err)
+	}
+	if probe.Flags == nil {
+		return errors.New("horizon: record carries no flags object")
+	}
+	return nil
+}
+
 // AssetStat is the subset of Horizon's /assets record that Assay reasons about.
 type AssetStat struct {
 	AssetType   string `json:"asset_type"`
@@ -126,13 +218,125 @@ type AssetStat struct {
 			Href string `json:"href"`
 		} `json:"toml"`
 	} `json:"_links"`
+	LatestLedger int64 `json:"latest_ledger,omitempty"`
+}
+
+// UnmarshalJSON decodes an asset record, requiring its flags object; see
+// requireFlagsObject for why an absent key must be an error rather than an
+// all-false flag set.
+func (s *AssetStat) UnmarshalJSON(b []byte) error {
+	type wire AssetStat
+	var w wire
+	if err := json.Unmarshal(b, &w); err != nil {
+		return fmt.Errorf("horizon: decode asset: %w", err)
+	}
+	if err := requireFlagsObject(b); err != nil {
+		return err
+	}
+	*s = AssetStat(w)
+	return nil
+}
+
+// AccountThresholds is the account's signing-threshold set, as Horizon names
+// it on the /accounts record.
+type AccountThresholds struct {
+	Low  int `json:"low_threshold"`
+	Med  int `json:"med_threshold"`
+	High int `json:"high_threshold"`
+}
+
+// Signer is one entry of Horizon's account signers array. `Key` is the signer
+// identifier (a G… account, a T… pre-auth tx hash, or an ed25519 key), `Type`
+// is Horizon's signer-type name, and `Weight` is the signing weight.
+//
+// The master key appears as an ed25519_public_key signer whose Key is the
+// account ID. A weight-0 master key entry is how a signer-locked issuer reads:
+// the account itself can no longer sign.
+type Signer struct {
+	Key    string `json:"key"`
+	Weight int    `json:"weight"`
+	Type   string `json:"type"`
 }
 
 // Account is the subset of Horizon's /accounts record that Assay reasons about.
 type Account struct {
-	AccountID  string `json:"account_id"`
-	HomeDomain string `json:"home_domain"`
-	Flags      Flags  `json:"flags"`
+	AccountID    string `json:"account_id"`
+	HomeDomain   string `json:"home_domain"`
+	Flags        Flags  `json:"flags"`
+	LatestLedger int64  `json:"latest_ledger,omitempty"`
+	// Thresholds and Signers answer whether the account can still sign at all.
+	// They are read by the mutability finding (#359).
+	Thresholds AccountThresholds `json:"thresholds"`
+	Signers    []Signer          `json:"signers"`
+	// SigningKnown reports whether the record carried BOTH a thresholds object
+	// and a signers array. It is false for fixtures captured before the
+	// mutability finding read signing state, and for any response that omits
+	// them; a check must never read an absent signers array as "no signers",
+	// because that would turn "we did not look" into the reassurance that the
+	// issuer is locked.
+	SigningKnown bool `json:"-"`
+}
+
+// UnmarshalJSON decodes an account record, requiring its flags object; see
+// requireFlagsObject for why an absent key must be an error rather than an
+// all-false flag set. Thresholds and signers are optional at decode time so
+// older fixtures keep loading, but their presence is recorded in
+// SigningKnown rather than inferred from a nil/zero value.
+func (a *Account) UnmarshalJSON(b []byte) error {
+	type wire Account
+	var w wire
+	if err := json.Unmarshal(b, &w); err != nil {
+		return fmt.Errorf("horizon: decode account: %w", err)
+	}
+	if err := requireFlagsObject(b); err != nil {
+		return err
+	}
+	var presence struct {
+		Thresholds json.RawMessage `json:"thresholds"`
+		Signers    json.RawMessage `json:"signers"`
+	}
+	if err := json.Unmarshal(b, &presence); err != nil {
+		return fmt.Errorf("horizon: decode account: %w", err)
+	}
+	w.SigningKnown = presence.Thresholds != nil && presence.Signers != nil
+	*a = Account(w)
+	return nil
+}
+
+// MasterKeyWeight returns the account's master key weight and the thresholds
+// that decide whether a transaction still needs a signature.
+//
+// The second return is false when the record did not publish signers and
+// thresholds; callers must treat that as "signing state unknown", never as a
+// weight of zero. When Horizon omits the master-key entry from signers, the
+// master weight is Stellar's default of 1.
+func (a *Account) MasterKeyWeight() (weight int, thresholds AccountThresholds, known bool) {
+	if a == nil || !a.SigningKnown {
+		return 0, AccountThresholds{}, false
+	}
+	for _, s := range a.Signers {
+		if s.Key == a.AccountID && s.Type == "ed25519_public_key" {
+			return s.Weight, a.Thresholds, true
+		}
+	}
+	return 1, a.Thresholds, true
+}
+
+// OtherSignerWeight returns the total weight of every signer that is not the
+// account's master key, and whether the record published signing state.
+func (a *Account) OtherSignerWeight() (weight int, known bool) {
+	if a == nil || !a.SigningKnown {
+		return 0, false
+	}
+	for _, s := range a.Signers {
+		if s.Key == a.AccountID && s.Type == "ed25519_public_key" {
+			continue
+		}
+		if s.Weight > 0 {
+			weight += s.Weight
+		}
+	}
+	return weight, true
 }
 
 // TrustlineBalance is a single credit-trustline entry from the balances array
@@ -148,17 +352,32 @@ type TrustlineBalance struct {
 	// IsAuthorized reports whether the issuer has authorized this trustline
 	// to transact (send and receive). An unauthorized trustline is frozen.
 	IsAuthorized bool `json:"is_authorized"`
+	// IsAuthorizedToMaintainLiabilities reports a partial freeze state
+	// (CAP-0018): the trustline cannot send or receive but existing open offers
+	// remain active. This is a SetTrustLineFlagsOp issued by the issuer.
+	IsAuthorizedToMaintainLiabilities bool `json:"is_authorized_to_maintain_liabilities"`
 	// IsClawbackEnabled reports whether the issuer's clawback power applies
 	// to this specific trustline. Under CAP-0035 this flag is fixed when the
 	// trustline is created: a holder who opened before the issuer set
 	// auth_clawback_enabled is not exposed even if the issuer's account flag
 	// is currently set. SetTrustLineFlagsOp cannot add it retroactively.
-	IsClawbackEnabled bool `json:"is_clawback_enabled"`
+	IsClawbackEnabled bool  `json:"is_clawback_enabled"`
+	LatestLedger      int64 `json:"latest_ledger,omitempty"`
 }
 
 // Client reads from a Horizon instance.
 type Client struct {
-	BaseURL   string
+	// BaseURL is the primary Horizon base URL. For backward compatibility,
+	// if BaseURLs is empty, BaseURL is used as the single endpoint.
+	BaseURL string
+	// BaseURLs is an ordered list of Horizon base URLs to try in order.
+	// If BaseURLs is non-empty, BaseURL is ignored and the list is used;
+	// the first URL in the list is also the default for evidence URL
+	// purposes when no other URL is available.
+	BaseURLs []string
+	// LastURL is the last URL that successfully answered a request, for
+	// evidence attribution. It is updated after each successful fetch.
+	LastURL   string
 	HTTP      *http.Client
 	UserAgent string
 }
@@ -170,6 +389,26 @@ func New(baseURL string) *Client {
 	}
 	return &Client{
 		BaseURL:   baseURL,
+		HTTP:      &http.Client{Timeout: 15 * time.Second},
+		UserAgent: defaultUserAgent,
+	}
+}
+
+// NewWithBaseURLs returns a Client configured with an ordered list of Horizon
+// base URLs for failover. BaseURLs are tried in order; the first one is also
+// used as the default for evidence URL purposes.
+func NewWithBaseURLs(baseURLs []string) *Client {
+	urls := make([]string, 0, len(baseURLs))
+	for _, u := range baseURLs {
+		if u = strings.TrimSpace(u); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	if len(urls) == 0 {
+		return New("")
+	}
+	return &Client{
+		BaseURLs:  urls,
 		HTTP:      &http.Client{Timeout: 15 * time.Second},
 		UserAgent: defaultUserAgent,
 	}
@@ -190,7 +429,8 @@ func (c *Client) Asset(ctx context.Context, code, issuer string) (*AssetStat, er
 			Records []AssetStat `json:"records"`
 		} `json:"_embedded"`
 	}
-	if err := c.get(ctx, "/assets?"+q.Encode(), &page); err != nil {
+	ledgerSeq, err := c.getWithLedger(ctx, "/assets?"+q.Encode(), &page)
+	if err != nil {
 		return nil, err
 	}
 	if len(page.Embedded.Records) == 0 {
@@ -209,6 +449,7 @@ func (c *Client) Asset(ctx context.Context, code, issuer string) (*AssetStat, er
 			code, issuer, rec.AssetCode, rec.AssetIssuer,
 		)
 	}
+	rec.LatestLedger = ledgerSeq
 	return &rec, nil
 }
 
@@ -219,7 +460,8 @@ func (c *Client) Asset(ctx context.Context, code, issuer string) (*AssetStat, er
 // flag Assay reads on that account is built into the scan.
 func (c *Client) Account(ctx context.Context, id string) (*Account, error) {
 	var a Account
-	if err := c.get(ctx, "/accounts/"+url.PathEscape(id), &a); err != nil {
+	ledgerSeq, err := c.getWithLedger(ctx, "/accounts/"+url.PathEscape(id), &a)
+	if err != nil {
 		return nil, err
 	}
 	if a.AccountID != id {
@@ -227,6 +469,7 @@ func (c *Client) Account(ctx context.Context, id string) (*Account, error) {
 			"horizon: account %s echoed %s", id, a.AccountID,
 		)
 	}
+	a.LatestLedger = ledgerSeq
 	return &a, nil
 }
 
@@ -236,11 +479,13 @@ func (c *Client) Trustline(ctx context.Context, holder, code, issuer string) (*T
 	var a struct {
 		Balances []TrustlineBalance `json:"balances"`
 	}
-	if err := c.get(ctx, "/accounts/"+url.PathEscape(holder), &a); err != nil {
+	ledgerSeq, err := c.getWithLedger(ctx, "/accounts/"+url.PathEscape(holder), &a)
+	if err != nil {
 		return nil, err
 	}
 	for i, b := range a.Balances {
 		if b.AssetCode == code && b.AssetIssuer == issuer {
+			a.Balances[i].LatestLedger = ledgerSeq
 			return &a.Balances[i], nil
 		}
 	}
@@ -260,7 +505,8 @@ func (c *Client) Trustlines(ctx context.Context, holder string) ([]TrustlineBala
 	var a struct {
 		Balances []TrustlineBalance `json:"balances"`
 	}
-	if err := c.get(ctx, "/accounts/"+url.PathEscape(holder), &a); err != nil {
+	ledgerSeq, err := c.getWithLedger(ctx, "/accounts/"+url.PathEscape(holder), &a)
+	if err != nil {
 		return nil, err
 	}
 	tls := make([]TrustlineBalance, 0, len(a.Balances))
@@ -268,33 +514,158 @@ func (c *Client) Trustlines(ctx context.Context, holder string) ([]TrustlineBala
 		if b.AssetCode == "" || b.AssetIssuer == "" {
 			continue
 		}
+		b.LatestLedger = ledgerSeq
 		tls = append(tls, b)
 	}
 	return tls, nil
 }
 
+// parseLatestLedger extracts the latest ledger sequence from HTTP response headers.
+func parseLatestLedger(h http.Header) int64 {
+	for _, key := range []string{"Latest-Ledger", "X-Current-Ledger", "X-Ledger-Sequence"} {
+		if val := h.Get(key); val != "" {
+			if seq, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && seq > 0 {
+				return seq
+			}
+		}
+	}
+	return 0
+}
+
+// LatestLedger returns the latest ledger sequence from Horizon's root endpoint (GET /).
+func (c *Client) LatestLedger(ctx context.Context) (int64, error) {
+	var root struct {
+		HistoryLatestLedger int64 `json:"history_latest_ledger"`
+		CoreLatestLedger    int64 `json:"core_latest_ledger"`
+	}
+	// Try each URL in BaseURLs, falling back to BaseURL.
+	var urls []string
+	if len(c.BaseURLs) > 0 {
+		urls = c.BaseURLs
+	} else {
+		urls = []string{c.BaseURL}
+	}
+	for i, url := range urls {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+"/", nil)
+		if err != nil {
+			if i+1 < len(urls) {
+				continue
+			}
+			return 0, fmt.Errorf("horizon: build root request: %w", err)
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", c.UserAgent)
+
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			if i+1 < len(urls) {
+				continue
+			}
+			return 0, fmt.Errorf("horizon: get /: %w", err)
+		}
+		defer resp.Body.Close() // nolint:errcheck
+		if resp.StatusCode != http.StatusOK {
+			if i+1 < len(urls) {
+				continue
+			}
+			return 0, fmt.Errorf("horizon: get /: status %d", resp.StatusCode)
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&root); err != nil {
+			if i+1 < len(urls) {
+				continue
+			}
+			return 0, fmt.Errorf("horizon: decode /: %w", err)
+		}
+		if root.HistoryLatestLedger > 0 {
+			return root.HistoryLatestLedger, nil
+		}
+		return root.CoreLatestLedger, nil
+	}
+	// Should not reach here, but just in case.
+	return 0, fmt.Errorf("horizon: get /: no URL answered")
+}
+
+// getWithLedger fetches from Horizon, trying each URL in BaseURLs in order.
+// On 404 it returns ErrNotFound immediately (404 is a valid answer, not an outage).
+// On transport errors or 5xx it fails over to the next URL.
+// On 200 it decodes the response and returns the ledger sequence.
+func (c *Client) getWithLedger(ctx context.Context, path string, out any) (int64, error) {
+	// Collect URLs to try: use BaseURLs if set, otherwise fall back to BaseURL.
+	var urls []string
+	if len(c.BaseURLs) > 0 {
+		urls = c.BaseURLs
+	} else {
+		urls = []string{c.BaseURL}
+	}
+
+	for i, url := range urls {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+path, nil)
+		if err != nil {
+			if i+1 < len(urls) {
+				continue
+			}
+			return 0, fmt.Errorf("horizon: build request %s on %s: %w", path, url, err)
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", c.UserAgent)
+
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			// Transport error: fail over to next URL if available, otherwise return.
+			if i+1 < len(urls) {
+				continue
+			}
+			return 0, fmt.Errorf("horizon: get %s on %s: %w", path, url, err)
+		}
+		defer resp.Body.Close() // nolint:errcheck
+
+		clockskew.Record(req.Context(), "horizon", resp.Request.URL.String(),
+			resp.Header.Get("Date"), time.Now().UTC())
+
+		if resp.StatusCode == http.StatusNotFound {
+			// 404 is a valid answer — the asset/account is not on this endpoint.
+			// Do not fail over; return ErrNotFound immediately.
+			return 0, fmt.Errorf("%w: %s", ErrNotFound, path)
+		}
+		if resp.StatusCode != http.StatusOK {
+			// 5xx or other error: fail over to next URL if available.
+			if i+1 < len(urls) {
+				continue
+			}
+			return 0, fmt.Errorf("horizon: get %s on %s: status %d", path, url, resp.StatusCode)
+		}
+
+		ledgerSeq := parseLatestLedger(resp.Header)
+		if ledgerSeq == 0 && path != "/" && path != "" {
+			if rootSeq, err := c.LatestLedger(ctx); err == nil && rootSeq > 0 {
+				ledgerSeq = rootSeq
+			}
+		}
+
+		dec := json.NewDecoder(resp.Body)
+		if err := dec.Decode(out); err != nil {
+			return 0, fmt.Errorf("horizon: decode %s on %s: %w", path, url, err)
+		}
+		// Decode accepts a valid first value and silently ignores anything after
+		// it. A response is either one JSON document or a decode error, never a
+		// record extracted from a larger or malformed payload.
+		var extra json.RawMessage
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			if err == nil {
+				err = errors.New("unexpected data after top-level value")
+			}
+			return 0, fmt.Errorf("horizon: decode %s on %s: trailing data: %w", path, url, err)
+		}
+		// Record the URL that answered for evidence attribution.
+		c.LastURL = url
+		return ledgerSeq, nil
+	}
+
+	// All URLs exhausted without a successful response.
+	return 0, fmt.Errorf("horizon: get %s: all URLs exhausted", path)
+}
+
 func (c *Client) get(ctx context.Context, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", c.UserAgent)
-
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return fmt.Errorf("horizon: get %s: %w", path, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("%w: %s", ErrNotFound, path)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("horizon: get %s: status %d", path, resp.StatusCode)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("horizon: decode %s: %w", path, err)
-	}
-	return nil
+	_, err := c.getWithLedger(ctx, path, out)
+	return err
 }

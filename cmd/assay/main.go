@@ -10,88 +10,41 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/use-assay/assay/internal/api"
 	"github.com/use-assay/assay/internal/attest"
+	"github.com/use-assay/assay/internal/bundle"
 	// Aliased because this file already has a local history() for the CLI's
 	// evidence view; this package is the persisted observation store behind the
 	// HTTP endpoint, a different thing.
 	historystore "github.com/use-assay/assay/internal/history"
 	"github.com/use-assay/assay/internal/mechanics"
+	"github.com/use-assay/assay/internal/registry"
 	"github.com/use-assay/assay/internal/replay"
 	"github.com/use-assay/assay/internal/scan"
-)
-
-const (
-	exitSuccess     = 0
-	exitGeneric     = 1
-	exitUsage       = 2
-	exitMissing     = 3
-	exitUnavailable = 4
-	exitUnknown     = 5
+	"github.com/use-assay/assay/internal/temporal"
 )
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var exitErr *commandExitError
+		if errors.As(err, &exitErr) {
+			if exitErr.err == nil {
+				os.Exit(exitErr.code)
+			}
+			fmt.Fprintln(os.Stderr, "assay:", exitErr.err)
+			os.Exit(exitErr.code)
+		}
 		fmt.Fprintln(os.Stderr, "assay:", err)
 		os.Exit(exitCodeForError(err))
 	}
-}
-
-func exitCodeForError(err error) int {
-	if err == nil {
-		return exitSuccess
-	}
-	// The native asset ("native" or "XLM", any case) is an input Assay
-	// understands and deliberately refuses, not one it fails to parse: the
-	// ledger gives it no issuer account, so there are no authorization flags
-	// to read and nothing to scan or attest. It is grouped with the other
-	// arguments these commands refuse (exit 2) so a script can tell "this
-	// identifier will never scan" from a transient failure without parsing
-	// stderr. Matched with errors.Is rather than the message text below, so
-	// wrapping or rewording cannot silently move it to another code.
-	// Documented in docs/cli.md.
-	if errors.Is(err, scan.ErrNativeAsset) {
-		return exitUsage
-	}
-	s := err.Error()
-	if strings.Contains(s, "unknown command") ||
-		strings.Contains(s, "no command given") ||
-		strings.Contains(s, "takes exactly one asset") ||
-		strings.Contains(s, "invalid asset") ||
-		strings.Contains(s, "expected asset") ||
-		strings.Contains(s, "bad request") ||
-		strings.Contains(s, "parse") ||
-		strings.Contains(s, "unknown preimage version") ||
-		strings.Contains(s, "flag provided but not defined") ||
-		strings.Contains(s, "invalid value") {
-		return exitUsage
-	}
-	if strings.Contains(s, "not found") ||
-		strings.Contains(s, "no such asset") ||
-		strings.Contains(s, "does not exist") {
-		return exitMissing
-	}
-	if strings.Contains(s, "timeout") ||
-		strings.Contains(s, "connection refused") ||
-		strings.Contains(s, "no route to host") ||
-		strings.Contains(s, "upstream") ||
-		strings.Contains(s, "network") ||
-		strings.Contains(s, "http") ||
-		strings.Contains(s, "exhausted") {
-		return exitUnavailable
-	}
-	if strings.Contains(s, "undetermined") ||
-		strings.Contains(s, "unevaluated") ||
-		strings.Contains(s, "inconsistent") {
-		return exitUnknown
-	}
-	return exitGeneric
 }
 
 // commandDeps are the process-level dependencies the subcommands use. They are
@@ -106,6 +59,10 @@ type commandDeps struct {
 	// scan fetches and classifies one asset. It is injected so tests never
 	// touch the network.
 	scan func(context.Context, mechanics.Asset) (*mechanics.Report, error)
+	// scanner builds a production Scanner for the given SEP-0042 lists and
+	// cache policy. It is injected so a test can observe what a command wires
+	// without constructing a transport.
+	scanner func([]string, scan.Options) *scan.Scanner
 	// serve starts the HTTP API. It is injected so dispatch can be tested
 	// without binding a port.
 	serve func([]string, *slog.Logger) error
@@ -119,36 +76,73 @@ func defaultDeps() commandDeps {
 		scan: func(ctx context.Context, a mechanics.Asset) (*mechanics.Report, error) {
 			return scan.New().Scan(ctx, a)
 		},
-		serve: runServe,
+		scanner: newScanner,
+		serve:   runServe,
 	}
+}
+
+// flagSetOutput is where a command's flag list is printed. It is a variable so
+// a test can capture the flags a command registers without starting it.
+var flagSetOutput io.Writer = os.Stderr
+
+// newFlagSet is the one place a command's FlagSet is built, so every command
+// reports help to the same writer.
+func newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(flagSetOutput)
+	return fs
 }
 
 func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `usage:
-  assay scan CODE-ISSUER          classify one asset and print the report as JSON
+  assay scan CODE-ISSUER|C...     classify one asset and print the report as JSON
+                                  (a C... SAC address is resolved via Stellar RPC)
   assay attestation CODE-ISSUER   print the on-chain attest() arguments for one asset
-  assay verify [-hash HEX] [-raw] [PREIMAGE]
-                                  check a canonical preimage against an evidence_hash
-  assay history [-guarantee] [-raw] CODE-ISSUER
+  assay verify [-json] [-max-age SECS] [-differential [-rpc URL]]
+               [-registry-rpc URL] [-contract C...] [-network NETWORK] CODE-ISSUER
+                                  compare a live scan with the on-chain attestation
+                                  (with -differential, also re-read issuer flags via RPC)
+  assay verify -bundle IN [-json]
+                                  verify an offline bundle without a network
+  assay diff [-json] A.json B.json
+                                  compare two saved reports and print what changed
+  assay history [-guarantee] [-raw] [-server URL] CODE-ISSUER
                                   print the asset's observation history
-  assay registry-history [-rpc URL] [-contract C...] [-json] ASSET
+  assay registry-history [-registry-rpc URL] [-rpc URL] [-contract C...] [-network NETWORK] [-json] ASSET
                                   print the registry's attest/revoke events for an asset
                                   (CODE-ISSUER or SAC address), bounded by RPC event retention
-  assay serve [-addr]             serve the HTTP API and UI
+  assay verify-preimage [-version VERSION] HASH PREIMAGE
+                                  compare a stored hash with canonical preimage bytes
+  assay checks                    print every check's ID and description
+  assay serve [-addr] [-history PATH] [-history-retention N] [-observe FILE] [-observe-interval DURATION]
+              [-attested FILE [-registry-rpc URL] [-staleness-window D]]
+                                  serve the HTTP API and UI
+  assay healthcheck [-url URL]
+                                  probe a running server's /healthz endpoint
   assay doctor [-network testnet|pubnet] [-horizon URL] [-rpc URL]
                 [-stellar-expert URL] [-timeout D]
                                   check the runtime configuration and endpoints
-
-Every command that scans accepts:
-  -cache-directory-ttl D   reuse a curated directory answer for D (0 disables)
-  -cache-blocklist-ttl D   reuse a blocklist answer for D (0 disables)
-  -no-cache                re-fetch curated sources on every scan
-  assay serve [-addr] [-history PATH]
-                                  serve the HTTP API and UI
+  assay version                   print scanner identity, preimage encodings
+                                  and build (VCS, Go) information
 
 Commands that scan also accept:
-  -asset-lists URL[,URL...]       SEP-0042 Stellar Asset Lists to consume
-                                  (repeatable). No list is used by default.
+  -cache-directory-ttl D   reuse a curated directory answer for D (0 disables)
+  -cache-blocklist-ttl D   reuse a blocklist answer for D (0 disables)
+  -no-cache                re-fetch curated sources and asset lists on every scan
+
+Commands that scan the live ledger (scan, attestation, history, serve) accept:
+  -network NAME            pubnet (default) or testnet; picks the SDF Horizon
+                           for that network. serve also reads env ASSAY_NETWORK
+
+Commands that consume SEP-0042 asset lists (scan, attestation, history, serve)
+also accept:
+  -asset-lists URL[,URL...]
+                           SEP-0042 Stellar Asset Lists to consume
+                           (repeatable). No list is used by default.
+
+A C... contract address is accepted by scan in place of CODE-ISSUER: the
+contract's name() is read through Stellar RPC and accepted only if re-deriving
+its SAC address reproduces the input.
 
 The scan command additionally accepts:
   -record DIR             save every upstream response into DIR with a
@@ -162,6 +156,32 @@ The attestation command additionally accepts:
                           v4 or assay-evidence-vN) instead of the one the
                           report binds, so an already-recorded hash can be
                           reproduced from a fresh scan
+  -bundle OUT             also write an offline verification bundle (raw
+                          source bytes, report, preimage, digest) to OUT
+
+The history command additionally accepts:
+  -server URL             fetch history from a running assay server instead of
+                          computing from a local scan (e.g. http://localhost:8080)
+
+The verify command additionally accepts:
+  -registry-rpc URL       Soroban RPC endpoint for the registry (env ASSAY_RPC_URL)
+  -contract ID            registry contract id (env ASSAY_CONTRACT_ID)
+  -network NAME           network used to derive the SAC id (env ASSAY_NETWORK)
+
+The serve command additionally accepts:
+  -history-retention N    observations kept per asset (default 256)
+  -observe FILE           path to asset list file for scheduled observation
+  -observe-interval DURATION
+                          interval between scheduled scans (default 6h)
+  -trusted-proxies CIDR[,CIDR...]
+                          trusted reverse proxy CIDRs for rate limiting
+  -attested FILE          attested-set file (attested.json format); /readyz
+                          then reports the registry's attested, unattested
+                          and stale counts for that set
+  -registry-rpc URL       Soroban RPC endpoint -attested reads through
+                          (env ASSAY_RPC_URL)
+  -staleness-window D     attestation age that counts as stale (default: the
+                          file's cadence)
 `)
 }
 
@@ -172,7 +192,7 @@ func run(args []string) error { return runWith(args, defaultDeps()) }
 func runWith(args []string, d commandDeps) error {
 	if len(args) == 0 {
 		usage(d.stderr)
-		return fmt.Errorf("no command given")
+		return usagef("no command given")
 	}
 
 	log := slog.New(slog.NewTextHandler(d.stderr, nil))
@@ -186,40 +206,66 @@ func runWith(args []string, d commandDeps) error {
 		return runHistory(args[1:], d)
 	case "verify":
 		return runVerify(args[1:])
+	case "diff":
+		return runDiff(args[1:], d)
 	case "registry-history":
 		return runRegistryHistory(args[1:], d)
+	case "verify-preimage":
+		return runVerifyPreimage(args[1:])
+	case "checks":
+		return runChecks(args[1:], d)
 	case "serve":
 		return d.serve(args[1:], log)
 	case "doctor":
 		return runDoctor(args[1:], d)
+	case "healthcheck":
+		return runHealthcheck(args[1:])
+	case "version", "-version", "--version":
+		// The identity form works both as a subcommand and as the
+		// conventional top-level flag, so `assay version`, `assay -version`
+		// and `assay --version` all answer the same thing.
+		return runVersion(args[1:], d)
 	default:
 		usage(d.stderr)
-		return fmt.Errorf("unknown command %q", args[0])
+		return usagef("unknown command %q", args[0])
 	}
 }
 
 func runScan(args []string, d commandDeps) error {
-	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	fs := newFlagSet("scan")
 	assetLists := assetListFlags(fs)
+	horizonURL := fs.String("horizon", "",
+		"Horizon base URL to use for scanning (overrides ASSAY_HORIZON_URL)")
+	network := networkFlag(fs, "")
+	cache := cacheFlags(fs)
 	recordDir := fs.String("record", "",
 		"save every upstream response into DIR for later -replay")
 	replayDir := fs.String("replay", "",
 		"serve every upstream response from a recording made with -record")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("scan takes exactly one asset (CODE-ISSUER)")
-	}
-	asset, err := scan.ParseAsset(fs.Arg(0))
-	if err != nil {
-		return err
+		return usagef("scan takes exactly one asset (CODE-ISSUER or a C… SAC address)")
 	}
 	if *recordDir != "" && *replayDir != "" {
 		return fmt.Errorf("-record and -replay are mutually exclusive")
 	}
 
-	scanFn, finish, err := scanFuncForRecording(assetLists(), d, *recordDir, *replayDir)
+	// Resolve the Horizon URL: flag takes precedence, then environment variable.
+	hz := *horizonURL
+	if hz == "" {
+		hz = os.Getenv("ASSAY_HORIZON_URL")
+	}
+	hz, declare, err := selectNetwork(*network, hz)
+	if err != nil {
+		return err
+	}
+	d = declareNetwork(d, declare)
+	// Set the env var so that scan.New() picks it up.
+	os.Setenv("ASSAY_HORIZON_URL", hz) // nolint:errcheck
+
+	scanFn, finish, scanner, err := scanFuncForRecording(assetLists(), cache(), d, *recordDir, *replayDir)
 	if err != nil {
 		return err
 	}
@@ -230,6 +276,21 @@ func runScan(args []string, d commandDeps) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	input := fs.Arg(0)
+	var asset mechanics.Asset
+	if scan.IsContractAddress(input) {
+		// A C… input is resolved through Stellar RPC before it can be scanned.
+		if scanner == nil {
+			scanner = d.scanner(assetLists(), cache())
+		}
+		asset, err = scanner.ResolveAsset(ctx, input)
+	} else {
+		asset, err = scan.ParseAsset(input)
+	}
+	if err != nil {
+		return fmt.Errorf("scan: %w", err)
+	}
+
 	report, err := scanFn(ctx, asset)
 	if err != nil {
 		return err
@@ -237,7 +298,10 @@ func runScan(args []string, d commandDeps) error {
 
 	enc := json.NewEncoder(d.stdout)
 	enc.SetIndent("", "  ")
-	return enc.Encode(report)
+	if err := enc.Encode(report); err != nil {
+		return fmt.Errorf("scan: write report: %w", err)
+	}
+	return nil
 }
 
 // scanFuncForRecording returns the scan function for the scanning subcommands
@@ -248,16 +312,16 @@ func runScan(args []string, d commandDeps) error {
 // fetchers' transport in a recorder; -replay replaces it with the recording.
 // Nothing else about the scan changes — same fetches, same engine — which is
 // what makes a replayed report comparable to the recorded one.
-func scanFuncForRecording(lists []string, d commandDeps, recordDir, replayDir string) (func(context.Context, mechanics.Asset) (*mechanics.Report, error), func(), error) {
+func scanFuncForRecording(lists []string, opts scan.Options, d commandDeps, recordDir, replayDir string) (func(context.Context, mechanics.Asset) (*mechanics.Report, error), func(), *scan.Scanner, error) {
 	if recordDir == "" && replayDir == "" {
-		return scanFuncFor(lists, d), func() {}, nil
+		return scanFuncFor(lists, opts, d), func() {}, nil, nil
 	}
-	scanner := newScanner(lists)
+	scanner := d.scanner(lists, opts)
 
 	if recordDir != "" {
 		rec, err := replay.NewRecorder(recordDir, scanner.Horizon.HTTP.Transport)
 		if err != nil {
-			return nil, func() {}, err
+			return nil, func() {}, nil, fmt.Errorf("record: %w", err)
 		}
 		wireTransport(scanner, rec)
 		return scanner.Scan, func() {
@@ -268,15 +332,15 @@ func scanFuncForRecording(lists []string, d commandDeps, recordDir, replayDir st
 				// next -replay into a confusing "unrecorded request".
 				_, _ = fmt.Fprintln(d.stderr, "assay: recording not written:", err)
 			}
-		}, nil
+		}, scanner, nil
 	}
 
 	rp, err := replay.NewReplayer(replayDir)
 	if err != nil {
-		return nil, func() {}, err
+		return nil, func() {}, nil, fmt.Errorf("replay: %w", err)
 	}
 	wireTransport(scanner, rp)
-	return scanner.Scan, func() {}, nil
+	return scanner.Scan, func() {}, scanner, nil
 }
 
 // wireTransport points every fetcher's client at the same transport. The
@@ -284,8 +348,11 @@ func scanFuncForRecording(lists []string, d commandDeps, recordDir, replayDir st
 // replacing the transport is the one seam every source shares.
 func wireTransport(s *scan.Scanner, rt http.RoundTripper) {
 	for _, c := range []*http.Client{
-		s.Horizon.HTTP, s.Toml.HTTP, s.Expert.HTTP, s.Lists.HTTP,
+		s.Horizon.HTTP, s.Toml.HTTP, s.Expert.HTTP, s.Lists.HTTP, s.RPC,
 	} {
+		if c == nil {
+			continue
+		}
 		c.Transport = rt
 	}
 }
@@ -294,11 +361,11 @@ func wireTransport(s *scan.Scanner, rt http.RoundTripper) {
 // SEP-0042 list is configured it returns the injected dependency, so dispatch
 // tests never touch the network; when lists are named it wires a production
 // scanner configured to consult them.
-func scanFuncFor(lists []string, d commandDeps) func(context.Context, mechanics.Asset) (*mechanics.Report, error) {
-	if len(lists) == 0 {
+func scanFuncFor(lists []string, opts scan.Options, d commandDeps) func(context.Context, mechanics.Asset) (*mechanics.Report, error) {
+	if len(lists) == 0 && opts == scan.DefaultOptions() {
 		return d.scan
 	}
-	return newScanner(lists).Scan
+	return d.scanner(lists, opts).Scan
 }
 
 // assetListFlags registers the -asset-lists flag shared by every command that
@@ -319,11 +386,38 @@ func assetListFlags(fs *flag.FlagSet) func() []string {
 }
 
 // newScanner returns a production Scanner configured to consult the given
-// SEP-0042 asset lists.
-func newScanner(lists []string) *scan.Scanner {
-	sc := scan.New()
+// SEP-0042 asset lists under the given reputation cache policy.
+func newScanner(lists []string, opts scan.Options) *scan.Scanner {
+	sc := scan.NewWithOptions(opts)
 	sc.AssetListURLs = lists
 	return sc
+}
+
+// cacheFlags registers the reputation-cache flags shared by every command that
+// scans, and returns the policy they describe. docs/caching.md tells an operator
+// to reach for these flags, so every command the document names has to register
+// them.
+func cacheFlags(fs *flag.FlagSet) func() scan.Options {
+	defaults := scan.DefaultOptions()
+	directoryTTL := fs.Duration("cache-directory-ttl", defaults.ReputationDirectoryTTL,
+		"reuse a curated directory answer for this long (0 disables)")
+	blocklistTTL := fs.Duration("cache-blocklist-ttl", defaults.ReputationBlocklistTTL,
+		"reuse a blocklist answer for this long (0 disables)")
+	noCache := fs.Bool("no-cache", false, "re-fetch curated sources and asset lists on every scan")
+	return func() scan.Options {
+		opts := scan.Options{
+			ReputationDirectoryTTL: *directoryTTL,
+			ReputationBlocklistTTL: *blocklistTTL,
+			NoReputationCache:      *noCache,
+			AssetListTTL:           defaults.AssetListTTL,
+		}
+		// -no-cache means every consumed signal is re-read, not only the
+		// reputation endpoints; a cached asset list would contradict its help.
+		if *noCache {
+			opts.AssetListTTL = 0
+		}
+		return opts
+	}
 }
 
 // listFlag collects repeated -asset-lists values as well as comma-separated
@@ -358,35 +452,72 @@ func (l *listFlag) Set(v string) error {
 // or the full assay-evidence-vN line; an empty value keeps the default
 // (newest binding wins). A verifier compares like with like because of it.
 func runAttestation(args []string, d commandDeps) error {
-	fs := flag.NewFlagSet("attestation", flag.ContinueOnError)
+	fs := newFlagSet("attestation")
 	assetLists := assetListFlags(fs)
+	horizonFlag := fs.String("horizon", "",
+		"Horizon base URL to use for scanning (overrides ASSAY_HORIZON_URL)")
+	network := networkFlag(fs, "")
+	cache := cacheFlags(fs)
 	preimage := fs.Bool("preimage", false, "include the canonical bytes evidence_hash commits to")
 	raw := fs.Bool("raw", false, "print only the attest() arguments, tab-separated, for scripting")
 	preimageVersion := fs.String("preimage-version", "",
 		"render the preimage under this encoding: v1, v2, v3, v4 or a full assay-evidence-vN line (default: the one the report binds)")
-	if err := fs.Parse(args); err != nil {
+	bundleOut := fs.String("bundle", "",
+		"also write an offline verification bundle (raw source bytes, report, preimage, digest) to this path")
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("attestation takes exactly one asset (CODE-ISSUER)")
+		return usagef("attestation takes exactly one asset (CODE-ISSUER)")
 	}
 	// The encoding is validated before the live scan: a mistyped version is a
 	// usage error, and discovering it after a 30-second fetch would waste the
 	// fetch and muddy the error.
 	if *preimageVersion != "" {
 		if _, err := attest.NormalizePreimageVersion(*preimageVersion); err != nil {
-			return err
+			return fmt.Errorf("attestation: %w", err)
 		}
 	}
 	asset, err := scan.ParseAsset(fs.Arg(0))
 	if err != nil {
+		return fmt.Errorf("attestation: %w", err)
+	}
+
+	// Resolve the Horizon URL: flag takes precedence, then environment variable.
+	hz := *horizonFlag
+	if hz == "" {
+		hz = os.Getenv("ASSAY_HORIZON_URL")
+	}
+	hz, declare, err := selectNetwork(*network, hz)
+	if err != nil {
 		return err
 	}
+	d = declareNetwork(d, declare)
+	// Set the env var so that scan.New() picks it up.
+	os.Setenv("ASSAY_HORIZON_URL", hz) // nolint:errcheck
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	report, err := scanFuncFor(assetLists(), d)(ctx, asset)
+	scanFn := scanFuncFor(assetLists(), cache(), d)
+	finish := func() {}
+	recordingDir := ""
+	if *bundleOut != "" {
+		dir, err := os.MkdirTemp("", "assay-bundle-*")
+		if err != nil {
+			return fmt.Errorf("create bundle recording directory: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		recordingDir = dir
+		// Record into a private directory first; the archive is written only
+		// after the report is derived, so a failed scan leaves no half bundle.
+		scanFn, finish, _, err = scanFuncForRecording(assetLists(), cache(), d, recordingDir, "")
+		if err != nil {
+			return err
+		}
+	}
+
+	report, err := scanFn(ctx, asset)
 	if err != nil {
 		return err
 	}
@@ -395,7 +526,18 @@ func runAttestation(args []string, d commandDeps) error {
 	// mistake for values.
 	params, err := attest.FromReportAs(report, *preimageVersion)
 	if err != nil {
-		return err
+		return fmt.Errorf("attestation: %w", err)
+	}
+
+	if *bundleOut != "" {
+		// Close the recording before packaging: the manifest and bodies are
+		// written by Close, and a bundle built from a still-open recorder would
+		// be missing every response.
+		finish()
+		if err := bundle.Write(*bundleOut, report, params, recordingDir); err != nil {
+			return fmt.Errorf("write verification bundle %s: %w", *bundleOut, err)
+		}
+		_, _ = fmt.Fprintf(d.stderr, "assay: wrote verification bundle %s\n", *bundleOut)
 	}
 
 	if *raw {
@@ -406,16 +548,20 @@ func runAttestation(args []string, d commandDeps) error {
 		// recorded hash) apart from "the recorded hash belongs to another
 		// encoding" (only the current rendering matches it).
 		if *preimageVersion == "" {
-			_, err := fmt.Fprintf(d.stdout, "%d\t%d\t%s\n", params.Severity, params.Flags, params.EvidenceHash)
-			return err
+			if _, err := fmt.Fprintf(d.stdout, "%d\t%d\t%s\n", params.Severity, params.Flags, params.EvidenceHash); err != nil {
+				return fmt.Errorf("attestation: write: %w", err)
+			}
+			return nil
 		}
 		current, err := attest.FromReport(report)
 		if err != nil {
-			return err
+			return fmt.Errorf("attestation: %w", err)
 		}
-		_, err = fmt.Fprintf(d.stdout, "%d\t%d\t%s\t%s\n",
-			params.Severity, params.Flags, params.EvidenceHash, current.EvidenceHash)
-		return err
+		if _, err := fmt.Fprintf(d.stdout, "%d\t%d\t%s\t%s\n",
+			params.Severity, params.Flags, params.EvidenceHash, current.EvidenceHash); err != nil {
+			return fmt.Errorf("attestation: write: %w", err)
+		}
+		return nil
 	}
 	if !*preimage {
 		params.Preimage = ""
@@ -423,35 +569,61 @@ func runAttestation(args []string, d commandDeps) error {
 
 	enc := json.NewEncoder(d.stdout)
 	enc.SetIndent("", "  ")
-	return enc.Encode(params)
+	if err := enc.Encode(params); err != nil {
+		return fmt.Errorf("attestation: write: %w", err)
+	}
+	return nil
 }
 
 func runHistory(args []string, d commandDeps) error {
-	fs := flag.NewFlagSet("history", flag.ContinueOnError)
+	fs := newFlagSet("history")
 	assetLists := assetListFlags(fs)
+	network := networkFlag(fs, "")
+	cache := cacheFlags(fs)
 	guarantee := fs.Bool("guarantee", false, "exit non-zero when there is no history")
 	raw := fs.Bool("raw", false, "print only the history, tab-separated, for scripting")
-	if err := fs.Parse(args); err != nil {
+	serverURL := fs.String("server", "", "fetch history from a running assay server (e.g. http://localhost:8080)")
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("history takes exactly one asset (CODE-ISSUER)")
+		return usagef("history takes exactly one asset (CODE-ISSUER)")
 	}
 
 	asset, err := scan.ParseAsset(fs.Arg(0))
 	if err != nil {
-		return err
+		return fmt.Errorf("history: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	report, err := scanFuncFor(assetLists(), d)(ctx, asset)
-	if err != nil {
-		return err
-	}
+	var hist []historyEntry
 
-	hist := history(report)
+	if *serverURL != "" {
+		// Fetch history from server.
+		var summary temporal.Summary
+		hist, summary, err = fetchHistoryFromServer(ctx, *serverURL, asset.String())
+		if err != nil {
+			return err
+		}
+		if len(hist) > 0 {
+			printHistorySummary(d.stderr, summary)
+		}
+	} else {
+		// Compute history from local scan (existing behavior).
+		hz, declare, err := selectNetwork(*network, os.Getenv("ASSAY_HORIZON_URL"))
+		if err != nil {
+			return err
+		}
+		d = declareNetwork(d, declare)
+		os.Setenv("ASSAY_HORIZON_URL", hz) // nolint:errcheck
+		report, err := scanFuncFor(assetLists(), cache(), d)(ctx, asset)
+		if err != nil {
+			return err
+		}
+		hist = history(report)
+	}
 
 	if len(hist) == 0 {
 		msg := "assay history: no observations for " + asset.String()
@@ -471,7 +643,124 @@ func runHistory(args []string, d commandDeps) error {
 
 	enc := json.NewEncoder(d.stdout)
 	enc.SetIndent("", "  ")
-	return enc.Encode(hist)
+	if err := enc.Encode(hist); err != nil {
+		return fmt.Errorf("history: write: %w", err)
+	}
+	return nil
+}
+
+// fetchHistoryFromServer fetches history from a running assay server's
+// /api/v1/history endpoint and derives, from the recorded observations, the
+// transition into each one and a summary of the whole sequence.
+//
+// The transitions are recomputed with temporal.All over the returned page
+// rather than read from the response, so every adjacent pair is compared —
+// including a capability added and removed again before the latest scan, which
+// a last-pair comparison would show as no change.
+func fetchHistoryFromServer(ctx context.Context, serverURL, asset string) ([]historyEntry, temporal.Summary, error) {
+	// Ensure serverURL has a scheme.
+	if !strings.HasPrefix(serverURL, "http://") && !strings.HasPrefix(serverURL, "https://") {
+		serverURL = "http://" + serverURL
+	}
+	// Trim trailing slash.
+	serverURL = strings.TrimSuffix(serverURL, "/")
+
+	reqURL := serverURL + "/api/v1/history?asset=" + url.QueryEscape(asset)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, temporal.Summary{}, fmt.Errorf("history: build request: %w", err)
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, temporal.Summary{}, fmt.Errorf("history: request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, temporal.Summary{}, fmt.Errorf("history: server returned %d: %s", resp.StatusCode, string(body))
+	}
+
+	// The server returns observations in the temporal.Observation shape, so
+	// they decode into that type directly and feed the same detectors the API
+	// uses. Only the fields the CLI reads are declared.
+	var serverResp struct {
+		Observations []temporal.Observation `json:"observations"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&serverResp); err != nil {
+		return nil, temporal.Summary{}, fmt.Errorf("history: decode response: %w", err)
+	}
+
+	obs := append([]temporal.Observation(nil), serverResp.Observations...)
+	sort.SliceStable(obs, func(i, j int) bool { return obs[i].At.Before(obs[j].At) })
+	transitions := temporal.All(obs)
+
+	hist := make([]historyEntry, 0, len(obs))
+	for i, o := range obs {
+		entry := historyEntry{
+			Asset:    o.Asset.String(),
+			Severity: o.Severity.String(),
+			Time:     o.At,
+		}
+		if i == 0 {
+			entry.Transition = "first"
+			entry.Reason = "earliest observation returned; there is nothing earlier to compare it with"
+		} else {
+			entry.Transition, entry.Reason = describeTransition(transitions[i-1])
+		}
+		if o.Undetermined {
+			entry.Reason = "undetermined (" + strings.Join(o.UndeterminedChecks, ", ") + "): " + entry.Reason
+		}
+		hist = append(hist, entry)
+	}
+	return hist, temporal.Summarize(obs), nil
+}
+
+// describeTransition reduces a derived transition to the term and reason the
+// history view prints. A transition that could not be derived prints its state
+// (unknown or missing), never "no change".
+func describeTransition(t temporal.Transition) (string, string) {
+	if t.State != temporal.Valid {
+		return string(t.State), t.Reason
+	}
+	var parts []string
+	if len(t.AddedNames) > 0 {
+		parts = append(parts, "added "+strings.Join(t.AddedNames, ", "))
+	}
+	if len(t.RemovedNames) > 0 {
+		parts = append(parts, "removed "+strings.Join(t.RemovedNames, ", "))
+	}
+	if len(parts) == 0 {
+		return "no change", "no capability bit moved; severity " +
+			t.SeverityBefore.String() + " -> " + t.SeverityAfter.String()
+	}
+	return strings.Join(parts, "; "), "severity " +
+		t.SeverityBefore.String() + " -> " + t.SeverityAfter.String() +
+		" (" + string(t.Attribution) + ")"
+}
+
+// printHistorySummary writes the whole-sequence capability summary. It goes to
+// stderr so the JSON and -raw output on stdout keep their shape.
+func printHistorySummary(w io.Writer, s temporal.Summary) {
+	none := func(n []string) string {
+		if len(n) == 0 {
+			return "none"
+		}
+		return strings.Join(n, ", ")
+	}
+	_, _ = fmt.Fprintf(w, "assay history: %d observations, state %s\n", s.Count, s.State)
+	_, _ = fmt.Fprintf(w, "  capabilities held at any point: %s\n", none(s.HeldNames))
+	_, _ = fmt.Fprintf(w, "  held now:                       %s\n", none(s.LatestNames))
+	if len(s.WithdrawnNames) > 0 {
+		_, _ = fmt.Fprintf(w, "  held earlier, not now:          %s "+
+			"(trustlines opened while held may still carry them; see CAP-0035)\n",
+			none(s.WithdrawnNames))
+	}
+	if s.Reason != "" {
+		_, _ = fmt.Fprintf(w, "  %s\n", s.Reason)
+	}
 }
 
 // history extracts the observation history from a report. The observations are
@@ -482,48 +771,43 @@ func history(rep *mechanics.Report) []historyEntry {
 		return nil
 	}
 	hist := make([]historyEntry, 0, len(rep.Evidence))
-	for _, e := range rep.Evidence {
-		hist = append(hist, historyEntry{
-			Asset:      rep.Asset.String(),
-			Severity:   rep.Severity.String(),
-			Transition: transition(e.Claim),
-			Reason:     e.Claim,
-			Time:       e.RetrievedAt.Time(),
-		})
+	for _, finding := range rep.Findings {
+		for _, e := range finding.Evidence {
+			hist = append(hist, historyEntry{
+				Asset:      rep.Asset.String(),
+				Severity:   rep.Severity.String(),
+				Transition: transition(finding, e),
+				Reason:     e.Claim,
+				Time:       e.RetrievedAt.Time(),
+			})
+		}
 	}
 	return hist
 }
 
-// transition reduces a plain-language evidence claim to the term the
-// consumer prints: whatever the issuer was observed doing, or unknown when a
-// source did not answer.
-func transition(claim string) string {
-	if claim == "" {
-		return "unknown"
+// transition classifies an observation from the check and source that
+// produced it. Claim text may contain issuer-controlled values, so it is
+// preserved as the reason but never used to choose the transition.
+func transition(finding mechanics.Finding, evidence mechanics.Evidence) string {
+	if evidence.Attempted {
+		return "not retrievable"
 	}
-	low := strings.ToLower(claim)
-	for _, s := range candidateTransitions {
-		if strings.Contains(low, s) {
-			return s
+	if finding.Check == "reputation" {
+		switch evidence.Source {
+		case "stellar.expert/directory":
+			switch evidence.Outcome {
+			case mechanics.EvidenceOutcomeMalicious:
+				return "malicious"
+			case mechanics.EvidenceOutcomeListed:
+				return "listed as"
+			}
+		case "stellar.expert/blocked-domains":
+			if evidence.Outcome == mechanics.EvidenceOutcomeBlocked {
+				return "blocked"
+			}
 		}
 	}
 	return "unknown"
-}
-
-// candidateTransitions is the set of ways an observation can read in this
-// project. It is deliberately small: the history view does not re-derive the
-// verdict, it only reports what each observation says.
-var candidateTransitions = []string{
-	"malicious",
-	"listed as",
-	"blocked",
-	"unverified",
-	"not retrievable",
-	"not present",
-	"credits",
-	"claims",
-	"borrow",
-	"pay",
 }
 
 type historyEntry struct {
@@ -534,43 +818,118 @@ type historyEntry struct {
 	Time       time.Time `json:"time"`
 }
 
+// openHistory returns the store serve records into: in memory when no path is
+// configured, file-backed when one is, and in both cases bounded by retention
+// observations per asset.
+func openHistory(path string, retention int) (*historystore.Store, error) {
+	if path == "" {
+		return historystore.NewWithRetention(retention), nil
+	}
+	store, err := historystore.OpenWithRetention(path, retention)
+	if err != nil {
+		return nil, fmt.Errorf("serve: history: %w", err)
+	}
+	return store, nil
+}
+
 func runServe(args []string, log *slog.Logger) error {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs := newFlagSet("serve")
 	assetLists := assetListFlags(fs)
+	horizonFlag := fs.String("horizon", "",
+		"Horizon base URL to use for scanning (overrides ASSAY_HORIZON_URL)")
+	network := networkFlag(fs, os.Getenv("ASSAY_NETWORK"))
+	cache := cacheFlags(fs)
 	addr := fs.String("addr", ":8080", "listen address")
 	historyPath := fs.String("history", "",
 		"path to the observation history log (JSON Lines); empty keeps history in memory only")
-	if err := fs.Parse(args); err != nil {
+	historyRetention := fs.Int("history-retention", historystore.DefaultRetention,
+		"observations retained per asset (minimum 1)")
+	observeFile := fs.String("observe", "",
+		"path to asset list file (one CODE-ISSUER per line) for scheduled observation")
+	observeInterval := fs.Duration("observe-interval", 6*time.Hour,
+		"interval between scheduled scans of the asset list")
+	trustedProxies := fs.String("trusted-proxies", "",
+		"comma-separated CIDRs of trusted reverse proxies whose X-Forwarded-For headers are trusted")
+	attestedPath := fs.String("attested", "",
+		"attested-set file (attested.json format) whose registry freshness /readyz reports; empty leaves it unconfigured")
+	registryRPC := fs.String("registry-rpc", envOr("ASSAY_RPC_URL", registry.DefaultRPCURL),
+		"Soroban RPC endpoint -attested reads the registry through (env ASSAY_RPC_URL)")
+	stalenessWindow := fs.Duration("staleness-window", 0,
+		"age after which an attestation in the -attested set counts as stale; 0 uses the file's cadence")
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	if *historyRetention < 1 {
+		return usagef("serve: -history-retention must be at least 1, got %d", *historyRetention)
+	}
+
+	// Resolve the Horizon URL: flag takes precedence, then environment variable.
+	hz := *horizonFlag
+	if hz == "" {
+		hz = os.Getenv("ASSAY_HORIZON_URL")
+	}
+	hz, declare, err := selectNetwork(*network, hz)
+	if err != nil {
+		return err
+	}
+	// Set the env var so that newScanner() / scan.New() picks it up.
+	os.Setenv("ASSAY_HORIZON_URL", hz) // nolint:errcheck
 
 	// The server is where a list configuration matters most: every scan it
 	// serves consults the same configured lists, attributed the same way, and
 	// records them in the observation history like any other evidence.
 	srv := api.NewServer(log)
-	srv.Scanner = newScanner(assetLists())
-	if *historyPath != "" {
-		store, err := historystore.Open(*historyPath)
+	if *trustedProxies != "" {
+		proxies, err := api.ParseTrustedProxies(*trustedProxies)
 		if err != nil {
-			return err
+			return fmt.Errorf("serve: trusted-proxies: %w", err)
 		}
-		srv.History = store
+		srv.TrustedProxies = proxies
 	}
+	srv.Scanner = newScanner(assetLists(), cache())
+	if declare != "" {
+		srv.Scanner.Network = declare
+	}
+	// Set before srv.Handler(), which builds the readiness prober once and
+	// captures the registry prober then.
+	srv.RegistryStaleness = registryStalenessProber(*attestedPath, *registryRPC, *stalenessWindow)
+	if p := srv.RegistryStaleness; p != nil && p.ConfigurationError != "" {
+		log.Warn("serve: registry staleness misconfigured; /readyz will report it as unknown", "err", p.ConfigurationError)
+	}
+	historyStore, err := openHistory(*historyPath, *historyRetention)
+	if err != nil {
+		return err
+	}
+	srv.History = historyStore
+	defer func() { _ = historyStore.Close() }()
 
-	httpSrv := &http.Server{
-		Addr:              *addr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	httpSrv := newHTTPServer(*addr, srv.Handler())
+	// Open SSE streams only watch the request context, which Shutdown does not
+	// cancel. Registering the server's shutdown hook ends those streams so
+	// Shutdown returns promptly instead of hitting its ten-second deadline.
+	httpSrv.RegisterOnShutdown(srv.Shutdown)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Start scheduled observation if configured.
+	if *observeFile != "" {
+		assets, err := parseAssetListFile(*observeFile)
+		if err != nil {
+			return fmt.Errorf("serve: observe: %w", err)
+		}
+		if len(assets) == 0 {
+			log.Info("serve: observe: asset list is empty, no scheduled scans")
+		} else {
+			log.Info("serve: observe: scheduled scans enabled", "assets", len(assets), "interval", *observeInterval)
+			go runScheduledObservation(ctx, log, srv.Scanner, srv, assets, *observeInterval)
+		}
+	}
+
 	errChan := make(chan error, 1)
 	go func() {
-		log.Info("assay listening", "addr", *addr, "history", *historyPath)
+		log.Info("assay listening", "addr", *addr, "history", *historyPath,
+			"network", srv.Scanner.Network, "horizon", srv.Scanner.Horizon.BaseURL)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errChan <- err
 		}
@@ -583,6 +942,98 @@ func runServe(args []string, log *slog.Logger) error {
 		log.Info("shutting down server gracefully")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("serve: shutdown: %w", err)
+		}
+		return nil
+	}
+}
+
+const serverWriteTimeoutMargin = 30 * time.Second
+
+// newHTTPServer keeps the server-level write deadline beyond every handler
+// deadline. In particular, exposure may spend 90 seconds assembling a page;
+// the additional margin leaves time to encode and send its partial response.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      api.DefaultExposureTimeout + serverWriteTimeoutMargin,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
+// parseAssetListFile reads a file with one CODE-ISSUER per line and returns
+// the parsed assets. Empty lines and lines starting with # are ignored.
+func parseAssetListFile(path string) ([]mechanics.Asset, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read asset list: %w", err)
+	}
+	var assets []mechanics.Asset
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		asset, err := scan.ParseAsset(line)
+		if err != nil {
+			return nil, fmt.Errorf("parse asset %q: %w", line, err)
+		}
+		assets = append(assets, asset)
+	}
+	return assets, nil
+}
+
+// runScheduledObservation runs periodic scans of the given assets and appends
+// observations to the history store. It runs until the context is cancelled.
+func runScheduledObservation(ctx context.Context, log *slog.Logger, scanner *scan.Scanner, srv *api.Server, assets []mechanics.Asset, interval time.Duration) {
+	// Run an initial scan immediately.
+	scanAll(ctx, log, scanner, srv, assets)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			scanAll(ctx, log, scanner, srv, assets)
+		}
+	}
+}
+
+// scanAll scans all assets sequentially and records observations through the
+// server, so a transition found by a scheduled scan reaches SSE clients the
+// same way a manual scan does.
+func scanAll(ctx context.Context, log *slog.Logger, scanner *scan.Scanner, srv *api.Server, assets []mechanics.Asset) {
+	for _, asset := range assets {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		scanCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		report, err := scanner.Scan(scanCtx, asset)
+		cancel()
+
+		if err != nil {
+			log.Error("scheduled scan failed", "asset", asset.String(), "err", err)
+			continue
+		}
+
+		// Record observation through the server so any transition is
+		// published to SSE clients exactly once.
+		if srv != nil && srv.History != nil {
+			obs := temporal.ObservationFromReport(report)
+			if err := srv.RecordObservation(asset.String(), obs); err != nil {
+				log.Error("scheduled scan: history append failed", "asset", asset.String(), "err", err)
+			}
+		}
+
+		log.Info("scheduled scan completed", "asset", asset.String(), "severity", report.Severity.String())
 	}
 }

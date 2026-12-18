@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/use-assay/assay/internal/attest"
+	"github.com/use-assay/assay/internal/horizon"
 	"github.com/use-assay/assay/internal/mechanics"
 )
 
@@ -31,6 +32,7 @@ func testReport() *mechanics.Report {
 		Evidence:           []mechanics.Evidence{},
 		UndeterminedChecks: []string{},
 		ScannedAt:          mechanics.NewCanonicalTime(time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)),
+		Network:            horizon.PublicNet,
 	}
 }
 
@@ -46,6 +48,7 @@ func deps(rep *mechanics.Report, scanErr error) (commandDeps, *bytes.Buffer, *by
 		scan: func(context.Context, mechanics.Asset) (*mechanics.Report, error) {
 			return rep, scanErr
 		},
+		scanner: newScanner,
 		serve: func(args []string, _ *slog.Logger) error {
 			*serveArgs = args
 			return nil
@@ -70,6 +73,9 @@ func TestDispatch(t *testing.T) {
 		if got.Asset.Code != "USDC" {
 			t.Errorf("scan output asset = %v", got.Asset)
 		}
+		if got.Network != horizon.PublicNet {
+			t.Errorf("scan output network = %q, want %q", got.Network, horizon.PublicNet)
+		}
 	})
 
 	t.Run("attestation", func(t *testing.T) {
@@ -89,6 +95,16 @@ func TestDispatch(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "no observations") {
 			t.Errorf("history output = %q", out.String())
+		}
+	})
+
+	t.Run("checks", func(t *testing.T) {
+		d, out, _, _ := deps(nil, nil)
+		if err := runWith([]string{"checks"}, d); err != nil {
+			t.Fatalf("checks: %v", err)
+		}
+		if !strings.Contains(out.String(), "capability") {
+			t.Errorf("checks output missing capability: %q", out.String())
 		}
 	})
 
@@ -293,9 +309,11 @@ func TestHistoryRawWithEvidence(t *testing.T) {
 			Source:      "stellar.expert/directory",
 			URL:         "https://api.stellar.expert/explorer/directory/" + cliIssuer,
 			Claim:       `listed as "Example" (domain "example.com", tags: )`,
+			Outcome:     mechanics.EvidenceOutcomeListed,
 			RetrievedAt: mechanics.NewCanonicalTime(time.Date(2026, 9, 27, 11, 0, 0, 0, time.UTC)),
 		},
 	}
+	rep.Findings = []mechanics.Finding{{Check: "reputation", Evidence: rep.Evidence}}
 
 	d, out, _, _ := deps(rep, nil)
 	if err := runWith([]string{"history", "-raw", "USDC-" + cliIssuer}, d); err != nil {

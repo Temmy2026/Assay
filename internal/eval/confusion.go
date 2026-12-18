@@ -3,9 +3,12 @@ package eval
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
 
+	"github.com/use-assay/assay/internal/horizon"
 	"github.com/use-assay/assay/internal/mechanics"
 	"github.com/use-assay/assay/internal/version"
 )
@@ -48,13 +51,24 @@ func severityValues() []mechanics.Severity {
 // BuildConfusionMatrix classifies every subject in the corpus against its
 // label, producing a confusion matrix over severity levels and checks.
 // Undetermined scans are counted as their own outcome class and are never
-// folded into agreement or disagreement.
+// folded into agreement or disagreement. A subject whose verdict is marked
+// unknown has no classification to agree with, so it is excluded rather than
+// counted as agreement.
 func BuildConfusionMatrix(engine *mechanics.Engine, fixturesDir string) (*ConfusionMatrix, error) {
-	labels := Corpus()
+	all, err := Corpus(fixturesDir)
+	if err != nil {
+		return nil, err
+	}
+	labels := make([]Label, 0, len(all))
+	for _, l := range all {
+		if !l.Unknown {
+			labels = append(labels, l)
+		}
+	}
 	corpusSize := len(labels)
 
 	matrix := &ConfusionMatrix{
-		Version:    version.Version,
+		Version:    version.Current(),
 		SampleSize: corpusSize,
 		CorpusSize: corpusSize,
 	}
@@ -94,6 +108,9 @@ func BuildConfusionMatrix(engine *mechanics.Engine, fixturesDir string) (*Confus
 		s, err := LoadSubject(fixturesDir, label.Dir)
 		if err != nil {
 			return nil, fmt.Errorf("load %s: %w", label.Dir, err)
+		}
+		if label.Network == "testnet" {
+			s.Network = horizon.TestNet
 		}
 		rep, err := engine.Run(context.Background(), s)
 		if err != nil {
@@ -212,35 +229,38 @@ func computeSampleSizes(labels []Label, matrix *ConfusionMatrix) {
 // If precision-recall is requested, it also emits those metrics with a caveat
 // about the small sample size.
 func (m *ConfusionMatrix) Print(precisionRecall bool) {
-	fmt.Printf("confusion matrix (sample size: %d subjects, corpus %s)\n", m.SampleSize, m.Version)
-	fmt.Println()
+	m.PrintTo(os.Stdout, precisionRecall)
+}
 
-	fmt.Println("=== severity level agreement ===")
-	fmt.Printf("%-12s %-10s %-12s %-14s %s\n", "severity", "agreed", "disagreed", "undetermined", "sample_size")
+// PrintTo writes the confusion matrix to w.
+func (m *ConfusionMatrix) PrintTo(w io.Writer, precisionRecall bool) {
+	_, _ = fmt.Fprintf(w, "confusion matrix (sample size: %d subjects, corpus %s)\n", m.SampleSize, m.Version)
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "=== severity level agreement ===")
+	_, _ = fmt.Fprintf(w, "%-12s %-10s %-12s %-14s %s\n", "severity", "agreed", "disagreed", "undetermined", "sample_size")
 	for _, row := range m.SeverityRows {
-		fmt.Printf("%-12s %-10d %-12d %-14d %d\n", row.Severity, row.Agreed, row.Disagreed, row.Undetermined, row.SampleSize)
+		_, _ = fmt.Fprintf(w, "%-12s %-10d %-12d %-14d %d\n", row.Severity, row.Agreed, row.Disagreed, row.Undetermined, row.SampleSize)
 	}
-	fmt.Println()
-
-	fmt.Println("=== check agreement ===")
-	fmt.Printf("%-18s %-10s %-12s %-14s %s\n", "check", "agreed", "disagreed", "undetermined", "sample_size")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "=== check agreement ===")
+	_, _ = fmt.Fprintf(w, "%-18s %-10s %-12s %-14s %s\n", "check", "agreed", "disagreed", "undetermined", "sample_size")
 	for _, row := range m.CheckRows {
-		fmt.Printf("%-18s %-10d %-12d %-14d %d\n", row.Check, row.Agreed, row.Disagreed, row.Undetermined, row.SampleSize)
+		_, _ = fmt.Fprintf(w, "%-18s %-10d %-12d %-14d %d\n", row.Check, row.Agreed, row.Disagreed, row.Undetermined, row.SampleSize)
 	}
-	fmt.Println()
+	_, _ = fmt.Fprintln(w)
 
 	if precisionRecall {
-		m.printPrecisionRecallCaveat()
+		m.printPrecisionRecallCaveat(w)
 	}
 }
 
-func (m *ConfusionMatrix) printPrecisionRecallCaveat() {
-	fmt.Println("=== precision / recall ===")
-	fmt.Println("WARNING: precision and recall are computed from a sample of only")
-	fmt.Printf("%d subjects. This sample size cannot support statistically\n", m.SampleSize)
-	fmt.Println("meaningful rates. These figures are illustrative only and must not")
-	fmt.Println("be cited as evidence of classifier accuracy.")
-	fmt.Println()
+func (m *ConfusionMatrix) printPrecisionRecallCaveat(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "=== precision / recall ===")
+	_, _ = fmt.Fprintln(w, "WARNING: precision and recall are computed from a sample of only")
+	_, _ = fmt.Fprintf(w, "%d subjects. This sample size cannot support statistically\n", m.SampleSize)
+	_, _ = fmt.Fprintln(w, "meaningful rates. These figures are illustrative only and must not")
+	_, _ = fmt.Fprintln(w, "be cited as evidence of classifier accuracy.")
+	_, _ = fmt.Fprintln(w)
 
 	totalAgreed := 0
 	totalDisagreed := 0
@@ -254,11 +274,11 @@ func (m *ConfusionMatrix) printPrecisionRecallCaveat() {
 
 	if totalClassified > 0 {
 		precision := float64(totalAgreed) / float64(totalClassified)
-		fmt.Printf("precision (severity): %.4f  (=%d/%d)\n", precision, totalAgreed, totalClassified)
+		_, _ = fmt.Fprintf(w, "precision (severity): %.4f  (=%d/%d)\n", precision, totalAgreed, totalClassified)
 	}
 	if totalAgreed+totalUndetermined > 0 {
 		recall := float64(totalAgreed) / float64(totalAgreed+totalUndetermined)
-		fmt.Printf("recall (severity): %.4f  (=%d/%d)\n", recall, totalAgreed, totalAgreed+totalUndetermined)
+		_, _ = fmt.Fprintf(w, "recall (severity): %.4f  (=%d/%d)\n", recall, totalAgreed, totalAgreed+totalUndetermined)
 	}
 }
 

@@ -1,31 +1,172 @@
 # The CLI
 
-`assay` is one binary with several subcommands. All of them print
-human-readable JSON by default; every subcommand that produces structured
-output also has a `-raw` form that prints tab-separated values, for scripts and
-CI.
+`assay` is one binary with several subcommands. Commands that emit a document
+(`scan`, `attestation`, `history`) print human-readable JSON by default, and
+scripts can ask for a tab-separated `-raw` form where one exists. `verify` and
+`diff` print a human-readable verdict by default and take `-json` for scripting.
 
 ```
 usage:
-  assay scan CODE-ISSUER          classify one asset and print the report as JSON
+  assay scan CODE-ISSUER|C...     classify one asset and print the report as JSON
+                                  (a C... SAC address is resolved via Stellar RPC)
   assay attestation CODE-ISSUER   print the on-chain attest() arguments for one asset
-  assay verify [-hash HEX] [-raw] [PREIMAGE]
-                                  check a canonical preimage against an evidence_hash
-  assay history [-guarantee] [-raw] CODE-ISSUER
+  assay verify [-json] [-max-age SECS] [-differential [-rpc URL]]
+               [-registry-rpc URL] [-contract C...] [-network NETWORK] CODE-ISSUER
+                                  compare a live scan with the on-chain attestation
+                                  (with -differential, also re-read issuer flags via RPC)
+  assay verify -bundle IN [-json]
+                                  verify an offline bundle without a network
+  assay diff [-json] A.json B.json
+                                  compare two saved reports and print what changed
+  assay history [-guarantee] [-raw] [-server URL] CODE-ISSUER
                                   print the asset's observation history
-  assay serve [-addr] [-history PATH]
+  assay registry-history [-registry-rpc URL] [-rpc URL] [-contract C...] [-network NETWORK] [-json] ASSET
+                                  print the registry's attest/revoke events for an asset
+                                  (CODE-ISSUER or SAC address), bounded by RPC event retention
+  assay verify-preimage [-version VERSION] HASH PREIMAGE
+                                  compare a stored hash with canonical preimage bytes
+  assay checks                    print every check's ID and description
+  assay serve [-addr] [-history PATH] [-history-retention N] [-observe FILE] [-observe-interval DURATION]
+              [-attested FILE [-registry-rpc URL] [-staleness-window D]]
                                   serve the HTTP API and UI
+  assay healthcheck [-url URL]
+                                  probe a running server's /healthz endpoint
   assay doctor [-network testnet|pubnet] [-horizon URL] [-rpc URL]
                 [-stellar-expert URL] [-timeout D]
                                   check the runtime configuration and endpoints
-```
+  assay version                   print scanner identity, preimage encodings
+                                  and build (VCS, Go) information
 
 Commands that scan also accept:
+  -cache-directory-ttl D   reuse a curated directory answer for D (0 disables)
+  -cache-blocklist-ttl D   reuse a blocklist answer for D (0 disables)
+  -no-cache                re-fetch curated sources and asset lists on every scan
+
+Commands that scan the live ledger (scan, attestation, history, serve) accept:
+  -network NAME            pubnet (default) or testnet; picks the SDF Horizon
+                           for that network. serve also reads env ASSAY_NETWORK
+
+Commands that consume SEP-0042 asset lists (scan, attestation, history, serve)
+also accept:
+  -asset-lists URL[,URL...]
+                           SEP-0042 Stellar Asset Lists to consume
+                           (repeatable). No list is used by default.
+
+A C... contract address is accepted by scan in place of CODE-ISSUER: the
+contract's name() is read through Stellar RPC and accepted only if re-deriving
+its SAC address reproduces the input.
+
+The scan command additionally accepts:
+  -record DIR             save every upstream response into DIR with a
+                          manifest, for later -replay
+  -replay DIR             serve every upstream response from a recording;
+                          an unrecorded request fails loudly instead of
+                          reaching the network
+
+The attestation command additionally accepts:
+  -preimage-version V     render the preimage under encoding V (v1, v2, v3,
+                          v4 or assay-evidence-vN) instead of the one the
+                          report binds, so an already-recorded hash can be
+                          reproduced from a fresh scan
+  -bundle OUT             also write an offline verification bundle (raw
+                          source bytes, report, preimage, digest) to OUT
+
+The history command additionally accepts:
+  -server URL             fetch history from a running assay server instead of
+                          computing from a local scan (e.g. http://localhost:8080)
+
+The verify command additionally accepts:
+  -registry-rpc URL       Soroban RPC endpoint for the registry (env ASSAY_RPC_URL)
+  -contract ID            registry contract id (env ASSAY_CONTRACT_ID)
+  -network NAME           network used to derive the SAC id (env ASSAY_NETWORK)
+
+The serve command additionally accepts:
+  -history-retention N    observations kept per asset (default 256)
+  -observe FILE           path to asset list file for scheduled observation
+  -observe-interval DURATION
+                          interval between scheduled scans (default 6h)
+  -trusted-proxies CIDR[,CIDR...]
+                          trusted reverse proxy CIDRs for rate limiting
+  -attested FILE          attested-set file (attested.json format); /readyz
+                          then reports the registry's attested, unattested
+                          and stale counts for that set
+  -registry-rpc URL       Soroban RPC endpoint -attested reads through
+                          (env ASSAY_RPC_URL)
+  -staleness-window D     attestation age that counts as stale (default: the
+                          file's cadence)
+```
+
+Commands that consume SEP-0042 asset lists (`scan`, `attestation`, `history`,
+`serve`) also accept:
 
 - `-asset-lists URL[,URL...]` — SEP-0042 Stellar Asset Lists to consume, given
   as a comma-separated list or repeated. **No list is used by default**: nothing
   is hardcoded as authoritative, and no report changes unless you opt in. See
   [asset-lists.md](asset-lists.md).
+
+## Asset identifiers
+
+Every command that takes an asset accepts the same three spellings of it:
+
+| Spelling | Example |
+| --- | --- |
+| `CODE-ISSUER` (canonical) | `USDC-GA5Z…` |
+| `CODE:ISSUER`, as most Stellar tools print it | `USDC:GA5Z…` |
+| a stellar.expert asset URL, paste-able from the browser | `https://stellar.expert/explorer/public/asset/USDC-GA5Z…` |
+
+They are normalised on input, and the canonical `CODE-ISSUER` form is what
+every output — report, evidence lines, preimage — prints, so the bytes
+`evidence_hash` commits to are identical whichever form you pasted. The URL's
+`<network>` segment is not checked: which ledger the scan reads is settled by
+the scanner's network binding (#41), not by the address bar.
+
+`assay scan` (and `GET /api/v1/scan`) additionally accept a **contract
+address** (`C...`), which is what the registry keys attestations on. The
+contract's `name()` is read through Stellar RPC and must return `CODE:ISSUER`;
+the input is accepted only when re-deriving that asset's SAC address reproduces
+it, so a contract that names some other asset is refused rather than believed.
+The RPC endpoint is `ASSAY_RPC_URL` or the public endpoint for the scanned
+network (SDF testnet, or `https://mainnet.sorobanrpc.com` on pubnet).
+
+### The network (`-network`)
+
+Assay scans pubnet unless told otherwise. To scan testnet:
+
+See [networks.md](networks.md) for how each check behaves on testnet, the
+undetermined rules, the evidence binding and the `ASSAY_NETWORK` caveat.
+
+```
+./assay scan -network testnet CODE-ISSUER
+./assay serve -network testnet
+ASSAY_NETWORK=testnet ./assay serve
+```
+
+`-network` takes `pubnet` or `testnet` and reads from that network's SDF
+Horizon. `-horizon https://horizon-testnet.stellar.org` (or
+`ASSAY_HORIZON_URL`) selects testnet too, because an SDF host names its own
+network. Any other Horizon host is taken to be pubnet, so pass `-network
+testnet` with a private testnet Horizon. A `-network` that contradicts an SDF
+Horizon URL is refused at startup.
+
+Only `serve` reads `ASSAY_NETWORK` as the network to scan. For `verify` and
+`registry-history` the same variable names the registry's network.
+
+One server scans one network. The history log does not record which, so do not
+reuse a `-history` file (the container's `/data` volume) across networks.
+
+### The Horizon endpoint (`-horizon`)
+
+`scan`, `attestation` and `serve` take `-horizon URL` to choose the Horizon
+server they read from. The flag overrides the `ASSAY_HORIZON_URL` environment
+variable, which in turn overrides the public default
+(`https://horizon.stellar.org`). Evidence URLs in the report name the endpoint
+that actually answered, so a report produced against a private Horizon says so.
+
+```
+./assay scan -horizon https://horizon.example.org CODE-ISSUER
+./assay attestation -horizon https://horizon.example.org CODE-ISSUER
+./assay serve -addr :8080 -horizon https://horizon.example.org
+```
 
 ## assay scan
 
@@ -92,52 +233,125 @@ SEVERITY<TAB>FLAGS<TAB>HASH(version)<TAB>HASH(current)
 does not match the recorded one but the second does, the evidence is unchanged
 and it reports `ENCODING` rather than a misleading `MISMATCH`.
 
-## assay verify
-
-Checks a canonical preimage against an `evidence_hash`. It is the third-party
-half of `attestation`: the attester publishes the bytes with
-`assay attestation -preimage`, the registry stores the hash, and `verify`
-decides whether the two correspond. It replaces the two commands and a human
-comparing hex that verification used to be.
-
-It reaches nothing. The preimage names its own asset, and the hash either
-matches these bytes or it does not. The preimage is read from a file, or from
-stdin when the argument is omitted or `-`.
+`-bundle OUT` writes an offline verification bundle while deriving the
+attestation: the exact response bytes the scan read, the report, the preimage,
+the digest and the scanner identity. The scan is recorded into a private
+temporary directory first, so a failed scan leaves no half-written archive.
 
 ```
-./assay verify -hash 0x688453bd… preimage.txt   # verdict for a published preimage
-./assay verify -hash "$(cat digest.txt)" < preimage.txt
-./assay attestation -preimage CODE-ISSUER | jq -r .preimage | ./assay verify -hash 0x688453bd…
-./assay verify -raw -hash 0x688453bd… preimage.txt   # just the recomputed hash
+./assay attestation -bundle attestation.tar.gz CODE-ISSUER
+./assay verify -bundle attestation.tar.gz
+```
+
+See [offline-bundle.md](offline-bundle.md) for the archive layout and the
+redistribution rules.
+
+## assay verify
+
+Checks one asset end to end: re-scans it, recomputes the evidence hash, reads
+the on-chain attestation through Soroban RPC simulation without external dependencies, and reports whether the two
+agree. It replaces two commands and a human comparing hex by eye.
+
+```
+./assay verify CODE-ISSUER
+./assay verify -json CODE-ISSUER
+./assay verify -max-age 3600 CODE-ISSUER   # also treat an old attestation as stale
+./assay verify -differential CODE-ISSUER   # also re-read issuer flags via Soroban RPC
+./assay verify -differential -rpc https://rpc.example CODE-ISSUER
+./assay verify -registry-rpc https://rpc.example -contract C... -network pubnet CODE-ISSUER
 ```
 
 Flags:
 
-- `-hash` — the `evidence_hash` to check against, 64 hex characters, with or
-  without a `0x` prefix and in either case. Omitted, the command prints the hash
-  the bytes produce, which is the value to compare against what is stored.
-- `-asset` — also require the preimage to be for this `CODE-ISSUER`, so a
-  correct hash for the wrong asset cannot pass.
-- `-raw` — print only the recomputed hash.
-- `-quiet` — print nothing and report the verdict through the exit status alone.
+- `-max-age SECS` — treat an attestation older than this many seconds as stale.
+  `0` (the default) disables the age check; freshness is the caller's policy.
+- `-json` — print the full verdict as JSON for scripting.
+- `-differential` — opt in to a second ledger read: re-derive the issuer's
+  authorization flags through Soroban RPC and compare them with the flags the
+  scan used. It does not change the hash comparison; it runs alongside it.
+- `-rpc URL` — Soroban RPC endpoint for `-differential` (default: SDF testnet;
+  distinct from `-registry-rpc`). A pubnet run must name an endpoint the caller trusts.
+- `-registry-rpc URL` — Soroban RPC endpoint for the registry (default: SDF testnet,
+  env `ASSAY_RPC_URL`).
+- `-contract ID` — registry contract ID (default: live deployment, env `ASSAY_CONTRACT_ID`).
+- `-network NAME` — network used to derive the SAC ID (default: `testnet`, env `ASSAY_NETWORK`).
 
-Semantics:
+Every command that scans also reads the asset's Stellar Asset Contract admin when
+an RPC endpoint is available: env `ASSAY_SAC_ADMIN_RPC_URL`. A testnet scan
+defaults to the SDF testnet endpoint; a pubnet scan skips the read unless the
+variable is set, because there is no pubnet RPC endpoint this project treats as
+authoritative. The admin is evidence only and never changes severity; see
+[the severity model](severity-model.md#the-sac-admin-is-evidence-not-a-severity-input).
 
-- **match** — JSON with `match: true`, exit 0.
-- **mismatch** — JSON carrying both `computed` and `claimed`, exit non-zero.
-  Those two values are the whole answer, so they are printed before the failure.
-- **malformed hash** — refused as its own error rather than reported as a
-  mismatch, so a truncated or mistyped hash is not mistaken for a broken
-  attestation.
-- **unreadable header** — noted on stderr, and the hash is still checked. The
-  bytes are what the hash covers, so a cosmetic problem must not hide a real
-  mismatch.
+The contract and network default to `ASSAY_CONTRACT_ID` and `ASSAY_NETWORK` (or the
+compiled defaults: live testnet registry and testnet). The verdict classes are deliberately
+distinct, and each has its own exit code:
 
-An unrecognised version line is a note rather than a failure, but it is not
-harmless: the version is inside the hash, so a version this build does not know
-reports itself rather than being compared against v1. A v1 preimage binds no
-check set and is reported as `unknown`, never as complete — the rule
-`docs/contract-interface.md` sets out.
+| Outcome | Meaning | Exit |
+| --- | --- | --- |
+| `agree` | the scan, recomputed hash and chain match | 0 |
+| `mismatch` | one or more of severity, flags or `evidence_hash` differs | 1 |
+| `stale` | they match, but the attestation is older than `-max-age` | 2 |
+| `absent` | no attestation exists on chain for this asset | 3 |
+| `unverifiable` | the scan is undetermined or unevaluated, so no verdict is possible | 4 |
+
+An undetermined scan never reports agreement. A mismatch names the differing
+fields and prints both sides.
+
+With `-differential`, the verdict also carries a `differential` object in JSON
+and a `differential:` section in text. Its state is one of the four defined in
+[differential.md](differential.md):
+
+| Differential state | Meaning | Verification exit |
+| --- | --- | --- |
+| `agreement` | both ledger routes read the same flags | unchanged (0 when the hash outcome is `agree`) |
+| `disagreement` | both answered with different flags | `1`, even when the hash comparison agreed |
+| `inconclusive_one_side` | exactly one route produced a reading | unchanged; not agreement, but not a disagreement |
+| `inconclusive_both_sides` | neither route produced a reading | unchanged; nothing was verified |
+
+A disagreement is the one differential state that fails verification: two
+independent readings of the same fact disagreeing needs human investigation,
+and neither side is chosen automatically. An inconclusive differential read is
+reported as such and never rendered as agreement.
+
+### Offline bundles
+
+`-bundle IN` verifies an archive written by `assay attestation -bundle`. It
+touches no network and runs no scan: it recomputes the digest from the archived
+preimage and checks every file the manifest binds.
+
+```
+./assay verify -bundle attestation.tar.gz
+./assay verify -bundle attestation.tar.gz -json
+```
+
+A valid bundle exits 0, a tampered or incomplete one exits 1, and an archive
+that cannot be opened exits 4 — a broken file is not a mismatch. `-max-age`
+cannot be combined with `-bundle`, because the archive records the report but
+not when the attestation was written. `-differential` is likewise refused with
+`-bundle`: an archive has no live scan to re-read flags from. The format, the
+files it contains and the redistribution terms are in
+[offline-bundle.md](offline-bundle.md).
+
+## assay diff
+
+Compares two saved reports (`assay scan` output) and prints what moved:
+capability bits added and removed, severity movement, accountability movement,
+and evidence-only changes. It runs the same detectors the history API uses, so
+"what changed" has one definition across the CLI and HTTP surfaces.
+
+```
+./assay scan CODE-ISSUER > before.json
+# ... time passes ...
+./assay scan CODE-ISSUER > after.json
+./assay diff before.json after.json
+./assay diff -json before.json after.json
+```
+
+Both documents must carry the same `schema_version` and describe the same
+asset. An undetermined side is reported as undetermined, not as "no change";
+[transitions.md](transitions.md) defines each state. The command validates the
+saved files but does not re-derive either verdict.
 
 ## assay history
 
@@ -149,8 +363,10 @@ whether it was ever different.
 
 Each entry carries the asset, the report's severity at scan time, the
 **transition** — what the issuer was observed doing, reduced to a term
-(`malicious`, `listed as`, `blocked`, `unverified`, `not retrievable`, …) — the
-observation's reason verbatim, and the time it was retrieved.
+(`malicious`, `listed as`, `blocked`, or `not retrievable`) — the observation's
+reason verbatim, and the time it was retrieved. These labels come from the
+check, evidence source, fetch status, and structured outcome. Claim text is
+shown as the reason only; it does not determine the label.
 
 An observation that does not reduce to a known transition prints as
 `unknown`. The history view deliberately does not re-derive the verdict; it
@@ -172,26 +388,162 @@ Semantics:
 - **valid state** — the observations print in time order.
 - **missing state** — a clear message (`no observations for ASSET`), and exit
   0 unless `-guarantee` was given.
-- **unknown state** — an observation whose claim matches no known transition
+- **unknown state** — an observation without a recognized structured outcome
   prints with transition `unknown` rather than being dropped.
+
+With `-server URL` the entries are the observations a running `assay serve` has
+recorded, oldest first, and each entry's transition is derived from the
+observation before it with
+[`temporal.All`](transitions.md#sequences-every-adjacent-pair) — `first`,
+`added …`, `removed …`, `no change`, or `unknown` when either side is
+undetermined. Every adjacent pair is compared, not only the last two, so a
+capability added and removed again between scans stays visible. A summary of
+the whole sequence goes to stderr, leaving stdout's JSON and `-raw` shapes
+unchanged:
+
+```
+assay history: 3 observations, state valid
+  capabilities held at any point: auth_clawback_enabled
+  held now:                       none
+  held earlier, not now:          auth_clawback_enabled (trustlines opened while held may still carry them; see CAP-0035)
+```
+
+## assay verify-preimage
+
+Compares a stored SHA-256 evidence hash with canonical preimage bytes. `PREIMAGE`
+is a file path, or `-` to read the bytes from standard input. `-version` names
+the encoding version expected by the stored hash; without it, the verifier
+checks the current bytes and then tests the supported v1-v4 representation
+changes. This comparison only downgrades a supplied preimage, since newer
+encodings bind metadata that older versions do not contain.
+
+```
+./assay verify-preimage HASH preimage.txt
+./assay verify-preimage -version assay-evidence-v1 HASH preimage.txt
+./assay attestation -preimage CODE-ISSUER | jq -r .preimage | ./assay verify-preimage HASH -
+```
+
+The command prints one token and uses distinct exit codes for verification
+outcomes:
+
+- `MATCH` — exit 0; the preimage hashes to the stored hash.
+- `MISMATCH` — exit 1; neither the supplied encoding nor a supported
+  version-only recomputation matches.
+- `ENCODING_DIFFERS` — exit 2; the same evidence matches after recomputing
+  with an older supported encoding version.
+- Invalid arguments, unsupported versions, or unreadable input — exit 3.
+
+## assay checks
+
+Prints every check's ID and `Describe()` text from the default engine, matching
+the check set bound into v2/v3/v4 preimages.
+
+```
+./assay checks
+```
+
+Output is tab-separated (`ID<TAB>DESCRIPTION`), one check per line:
+
+```
+capability	Maps the issuer's authorization flags to a capability severity: what the issuer can do to a holder's balance. Says nothing about who the issuer is or whether they are likely to use the power.
+mutability	Reports whether the issuer's flag set can still change: locked with no dangerous flags (a durable safety property), locked with freeze or clawback (the power is permanent), or unlocked (the issuer may add freeze or confiscation later, which under CAP-0035 would not reach existing trustlines but would apply to ones opened after the change). Never sets severity: auth_immutable is not a power over holders.
+reputation	Consumes StellarExpert's curated address directory and malicious-domain blocklist, plus any configured SEP-0042 asset list, as attributed evidence. Escalates to critical on a confirmed listing; never lowers severity, and says nothing about an asset that a curated list does not contain.
+sep1-domain	Checks whether the issuer's advertised home_domain publishes a stellar.toml that claims this exact asset. Establishes accountability, not safety: it never raises or lowers severity.
+```
 
 ## assay serve
 
 Serves the HTTP API and UI. The API exposes the same reports the CLI prints;
 see `docs/integrating.md` for what a consumer reads out of it, and
-[history.md](history.md) for the observation history endpoint.
+[history.md](history.md) for the observation history endpoint. **Running an
+instance** — the full flag table, where state lives and how to back it up,
+which probe to wire to what, metrics, rate limits, a reverse-proxy example and
+a hardened systemd unit — is covered in [serving.md](serving.md).
 
 ```
 ./assay serve -addr :8080
 ./assay serve -addr :8080 -history /var/lib/assay/history.jsonl
+./assay serve -addr :8080 -history /var/lib/assay/history.jsonl -history-retention 1024
+./assay serve -addr 127.0.0.1:8080 -trusted-proxies 127.0.0.1/32 -attested attested.json
 ```
 
 Each successful `GET /api/v1/scan` records an observation, and
 `GET /api/v1/history?asset=CODE-ISSUER` returns them in time order with the
 derived transitions. `-history` points that store at an append-only JSON Lines
 log so it survives a restart; without it, history is in memory and lost when the
-process exits. The default retention is 256 observations per asset and the
+process exits. `-history-retention N` sets how many observations are kept per
+asset, for both the in-memory and the file-backed store; the default is 256 and
+`GET /api/v1/history` reports the configured value as `retention`. The full
 policy is in [history.md](history.md).
+
+**Rate limiting.** `GET /api/v1/exposure` is always rate-limited (default: 5
+requests burst, 1 per second per client address) because one request fans out
+to a full scan per asset; a refused request returns `429 Too Many Requests`
+with a `Retry-After` header. `GET /api/v1/scan` is **not rate-limited** by
+`assay serve`, so local and development use works without configuration. A
+public deployment must limit it at the reverse proxy to protect the shared
+Horizon and StellarExpert upstreams; [serving.md](serving.md#reverse-proxy) has
+an example.
+
+Behind a reverse proxy or load balancer, configure `-trusted-proxies CIDR[,CIDR...]`
+so rate limiters key on the real client IP from `X-Forwarded-For` rather than
+the proxy peer. Untrusted peers cannot spoof their bucket via headers. See [api.md](api.md).
+
+The container image runs this command as a non-root user with a `/data` history
+volume and a built-in healthcheck. See [serving.md](serving.md).
+
+## assay healthcheck
+
+Probes a running server's liveness endpoint. It exists for the container
+image's `HEALTHCHECK`, which cannot use a shell or curl because the runtime is
+`scratch`.
+
+```
+./assay healthcheck
+./assay healthcheck -url http://127.0.0.1:9090/healthz -timeout 2s
+```
+
+It succeeds only on `200` with the body `ok`; any other status, body, or
+connection failure is an error. The default URL is
+`http://127.0.0.1:8080/healthz`, the address `assay serve` listens on by
+default.
+
+## assay version
+
+Prints the scanner identity a verifier needs before comparing hashes: which
+scanner produces this binary's reports, which preimage encoding it binds, and
+how the binary was built. `assay -version` and `assay --version` print the
+same thing.
+
+```
+./assay version
+```
+
+One fact per line:
+
+```
+scanner:       devel
+preimage:      assay-evidence-v4
+encodings:     assay-evidence-v1 assay-evidence-v2 assay-evidence-v3 assay-evidence-v4
+module:        github.com/use-assay/assay devel
+go:            go1.26.9
+vcs.revision:  7f3c1ab4e0d9c8b2a6f5d4c3b2a1908f7e6d5c4b
+vcs.modified:  false
+```
+
+- `scanner` is `attest.ScannerIdentity` — the same identity the v4 preimage's
+  `scanner` line binds, so the printed value and the hashed value cannot
+  disagree for the same binary. `devel` means the binary was built from a
+  checkout without a release tag (see [verifying.md](verifying.md)).
+- `preimage` is the newest preimage encoding this build writes. `encodings`
+  lists every encoding the build still understands, oldest first, so a
+  verifier knows whether the binary can reproduce an already-recorded
+  `evidence_hash` under its original encoding.
+- `module`, `module version`, `go`, `vcs.revision` and `vcs.modified` come
+  from the build info the Go toolchain stamps into the binary — the same
+  facts `go version -m` prints, reduced to the ones a verifier needs. The VCS
+  fields read `unknown` when the binary carries no VCS stamp (for example a
+  release built with `-buildvcs=false`).
 
 ## assay doctor
 
@@ -222,8 +574,9 @@ then one `PASS` or `FAIL` line per endpoint. A network mismatch names both
 passphrases. Any failed check makes the command exit non-zero; an unreachable
 source is reported after `-timeout` (default 3s) instead of hanging.
 
-`make doctor` is the related local toolchain check: it reports the Go version
-`go.mod` expects and verifies the installed Go is new enough.
+`make doctor` is the related local toolchain check: it compares the local
+Go, Rust, wasm target, `stellar` CLI and ShellCheck against the versions this
+repo pins, and reports `OK` or `MISMATCH` for each.
 
 ## Exit codes
 

@@ -1,16 +1,32 @@
 #![cfg(test)]
 
+extern crate std;
+
 pub mod fail_closed;
 
 use super::*;
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, EnvTestConfig, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
     vec, BytesN, Env, IntoVal, Map, Symbol, Vec,
 };
 
 fn setup() -> (Env, SafetyRegistryClient<'static>, Address) {
     let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    (env, client, admin)
+}
+
+fn cost_setup() -> (Env, SafetyRegistryClient<'static>, Address) {
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
     env.mock_all_auths();
 
     let contract_id = env.register(SafetyRegistry, ());
@@ -57,6 +73,7 @@ fn attest_then_read_roundtrips() {
     assert_eq!(got.flags, MECH_AUTH_REVOCABLE);
     assert_eq!(got.attested_at, 1_000);
     assert_eq!(got.evidence_hash, hash(&env));
+    assert_eq!(got.preimage_version, 4);
 }
 
 #[test]
@@ -86,6 +103,29 @@ fn stale_attestation_fails_closed() {
 
     // max_age_secs = 0 disables the freshness requirement.
     assert!(client.is_safe(&asset, &SEVERITY_MEDIUM, &0));
+}
+
+/// The registry's deployed contract uses zero to opt out of freshness checks
+/// on every read gate. `assay_gate::check_policy` intentionally uses a strict
+/// zero-second window instead; the cross-API difference is documented in
+/// `docs/contract-interface.md`.
+#[test]
+fn zero_max_age_disables_freshness_across_registry_gates() {
+    let (env, client, admin) = setup();
+    let asset = Address::generate(&env);
+
+    env.ledger().set_timestamp(1_000);
+    client.attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env));
+    env.ledger().set_timestamp(1_601);
+
+    assert!(client.is_safe(&asset, &SEVERITY_CLEAR, &0));
+    assert!(client.is_safe_masked(&asset, &0, &0));
+
+    match client.quorum(&asset, &vec![&env, admin.clone()], &1, &0) {
+        Quorum::Met(safety) => assert_eq!(safety.attested_at, 1_000),
+        other => panic!("expected stale attestation to count at zero age, got {other:?}"),
+    }
+    assert!(client.is_safe_quorum(&asset, &vec![&env, admin], &1, &SEVERITY_CLEAR, &0,));
 }
 
 #[test]
@@ -129,6 +169,120 @@ fn attest_rejects_out_of_range_severity() {
         .expect_err("severity above critical must be rejected");
 
     assert_eq!(err, Ok(Error::InvalidSeverity));
+}
+
+// ---------------------------------------------------------------------------
+// Asset address validation (#349)
+// ---------------------------------------------------------------------------
+
+/// The registry is not an asset. A write keyed on the registry's own address
+/// would store `DataKey::Safety(registry)` inside the registry, and its event
+/// would read as the registry attesting itself — so it is refused outright
+/// rather than left to be harmless-looking pollution.
+#[test]
+fn attest_rejects_the_registrys_own_address() {
+    let (env, client, _) = setup();
+
+    let err = client
+        .try_attest(&client.address.clone(), &SEVERITY_CLEAR, &0, &hash(&env))
+        .expect_err("the registry must not attest itself");
+
+    assert_eq!(err, Ok(Error::InvalidAsset));
+    assert_eq!(client.get_safety(&client.address), None);
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        vec![&env],
+        "a rejected address must publish no event"
+    );
+}
+
+/// The admin is the writer, never the subject. The admin is usually an
+/// account, which the type check below already covers, so this pins the direct
+/// comparison too — `init` accepts any `Address`, including a contract.
+#[test]
+fn attest_rejects_the_admin_address() {
+    let (env, client, admin) = setup();
+
+    let err = client
+        .try_attest(&admin, &SEVERITY_CLEAR, &0, &hash(&env))
+        .expect_err("the admin address is not an asset");
+
+    assert_eq!(err, Ok(Error::InvalidAsset));
+    assert_eq!(client.get_safety(&admin), None);
+}
+
+/// A Stellar Asset Contract is a contract, so an account address can be ruled
+/// out by reading the address's type tag alone. This is the fat-finger case
+/// the check exists for: pasting an issuer account where a SAC address belongs
+/// would otherwise be keyed, rented and published as if it were the asset.
+#[test]
+fn attest_rejects_a_non_contract_address() {
+    let (env, client, _) = setup();
+    // The live attester/admin account from docs/deployment.md: a real G… key,
+    // the exact string a mis-paste would produce.
+    let issuer_account = Address::from_str(
+        &env,
+        "GALIEUOBDLTFJHTVH5E3MT2BMDTQ3PKMX2U6BRXVKLEB7ARFORFNNMVY",
+    );
+
+    let err = client
+        .try_attest(&issuer_account, &SEVERITY_CLEAR, &0, &hash(&env))
+        .expect_err("an account address can never be a Stellar Asset Contract");
+
+    assert_eq!(err, Ok(Error::InvalidAsset));
+    // Nothing keyed and nothing published: refused, not recorded.
+    assert_eq!(client.get_safety(&issuer_account), None);
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        vec![&env]
+    );
+}
+
+/// The address rule is enforced on the batch path by the same shared
+/// validation, so a bad address in the middle of a batch writes nothing —
+/// not the elements before it, not the elements after it, not itself.
+#[test]
+fn batch_with_an_invalid_asset_address_writes_nothing() {
+    let (env, client, admin) = setup();
+    let before = Address::generate(&env);
+    let after = Address::generate(&env);
+
+    for offender in [
+        admin.clone(),
+        client.address.clone(),
+        Address::from_str(
+            &env,
+            "GALIEUOBDLTFJHTVH5E3MT2BMDTQ3PKMX2U6BRXVKLEB7ARFORFNNMVY",
+        ),
+    ] {
+        let err = client
+            .try_attest_many(&vec![
+                &env,
+                att(&env, &before, SEVERITY_CLEAR, 0),
+                att(&env, &offender, SEVERITY_CLEAR, 0),
+                att(&env, &after, SEVERITY_CLEAR, 0),
+            ])
+            .expect_err("a batch containing an invalid address must be rejected");
+
+        assert_eq!(err, Ok(Error::InvalidAsset));
+
+        assert_eq!(
+            client.get_safety(&before),
+            None,
+            "element before the bad one"
+        );
+        assert_eq!(client.get_safety(&after), None, "element after the bad one");
+        assert_eq!(
+            client.get_safety(&offender),
+            None,
+            "the invalid element itself"
+        );
+        assert_eq!(
+            env.events().all().filter_by_contract(&client.address),
+            vec![&env],
+            "a rejected batch must publish no events"
+        );
+    }
 }
 
 /// Even if a bad attestation somehow existed, a gate below High must not admit
@@ -232,12 +386,12 @@ fn masked_gate_stale_attestation_fails_closed() {
     assert!(client.is_safe_masked(&asset, &POLICY_MASK_CONFISCATION_ONLY, &0));
 }
 
-/// A successful attest emits one event with topics ("attest", asset) and data
-/// (severity, flags, attested_at). Events published by this contract are
-/// isolated with filter_by_contract so any auth-machinery events elsewhere in
-/// the environment do not confuse the assertion.
+/// A successful attest emits one event with topics ("attest", asset) and every
+/// remaining field needed to reconstruct the stored Safety. Events published
+/// by this contract are isolated with filter_by_contract so auth-machinery
+/// events elsewhere in the environment do not confuse the assertion.
 #[test]
-fn attest_emits_event_on_success() {
+fn attest_emits_reconstructable_event_on_success() {
     let (env, client, _) = setup();
     let asset = Address::generate(&env);
     env.ledger().set_timestamp(1_234);
@@ -250,9 +404,14 @@ fn attest_emits_event_on_success() {
     let mut data = Map::<Symbol, soroban_sdk::Val>::new(&env);
     data.set(Symbol::new(&env, "attested_at"), 1_234u64.into_val(&env));
     data.set(
+        Symbol::new(&env, "evidence_hash"),
+        hash(&env).into_val(&env),
+    );
+    data.set(
         Symbol::new(&env, "flags"),
         MECH_AUTH_REVOCABLE.into_val(&env),
     );
+    data.set(Symbol::new(&env, "preimage_version"), 4u32.into_val(&env));
     data.set(
         Symbol::new(&env, "severity"),
         SEVERITY_MEDIUM.into_val(&env),
@@ -287,6 +446,8 @@ fn attest_publishes_no_event_on_rejection() {
         &MECH_CLAWBACK_ENABLED,
         &hash(&env),
     );
+    // InvalidAsset.
+    let _ = client.try_attest(&client.address.clone(), &SEVERITY_CLEAR, &0, &hash(&env));
 
     assert_eq!(
         env.events().all().filter_by_contract(&client.address),
@@ -593,6 +754,164 @@ fn is_safe_property_exhaustive() {
     }
 }
 
+/// Deterministic generator for the u64-extreme property tests below.
+///
+/// A seeded generator keeps a failure reproducible without adding a property-
+/// testing dependency (and therefore without changing Cargo.lock). splitmix64
+/// is used because it is tiny, stable, and produces a different value for
+/// every call from one seed.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Draw a value from the top of the u64 range, where freshness arithmetic is
+/// most likely to wrap, with occasional small values so the same test also
+/// covers the ordinary path.
+fn extreme_u64(state: &mut u64) -> u64 {
+    match splitmix64(state) % 5 {
+        0 => u64::MAX,
+        1 => u64::MAX - 1,
+        2 => u64::MAX - 600,
+        3 => u64::MAX / 2,
+        _ => splitmix64(state) % 2_000,
+    }
+}
+
+/// Property: `is_safe` must not admit anything because freshness arithmetic
+/// wrapped. Every generated case is compared with the saturating model the
+/// contract documents. The cases deliberately include `max_age_secs` and
+/// `attested_at` at `u64::MAX`, and an `attested_at` ahead of ledger time.
+///
+/// A wrapping subtraction is never smaller than a saturating one, so a wrap
+/// can only turn a fresh attestation into a refused one, never the reverse.
+/// The explicit assertions below pin that direction: the future-attestation
+/// cases difference is safe-direction only, and the result still matches the
+/// saturating model.
+#[test]
+fn is_safe_property_u64_extremes_seeded() {
+    let (env, client, _) = setup();
+    let seed = 0x5EED_0352_0000_0001u64;
+    let mut state = seed;
+
+    for case in 0..256u32 {
+        let asset = Address::generate(&env);
+        let attested_at = extreme_u64(&mut state);
+        let max_age = extreme_u64(&mut state);
+        let now = match splitmix64(&mut state) % 6 {
+            0 => attested_at,
+            1 => attested_at.saturating_sub(1),
+            2 => attested_at.saturating_add(1),
+            3 => u64::MAX,
+            4 => u64::MAX - 1,
+            _ => splitmix64(&mut state) % 2_000,
+        };
+
+        env.ledger().set_timestamp(attested_at);
+        client.attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env));
+        env.ledger().set_timestamp(now);
+
+        let age = now.saturating_sub(attested_at);
+        let expected = max_age == 0 || age <= max_age;
+        let actual = client.is_safe(&asset, &SEVERITY_CRITICAL, &max_age);
+
+        assert_eq!(
+            actual, expected,
+            "seed={seed:#x} case={case} attested_at={attested_at} now={now} max_age={max_age} age={age}"
+        );
+
+        // The only cases where wrapping and saturating arithmetic differ are
+        // future attestations, where wrapping yields a huge age and
+        // saturating yields zero. That difference can only refuse more, so
+        // no admission is attributable to a wrap.
+        let wrapped_age = now.wrapping_sub(attested_at);
+        if wrapped_age != age {
+            assert!(
+                now < attested_at,
+                "seed={seed:#x} case={case} unexpected wrap direction"
+            );
+            assert!(
+                wrapped_age > age,
+                "seed={seed:#x} case={case} wrap was smaller than saturating age"
+            );
+            assert_eq!(
+                actual, expected,
+                "seed={seed:#x} case={case} wrap changed the answer"
+            );
+        }
+    }
+}
+
+/// The same property for `is_safe_masked`. The forbidden mask varies across the
+/// named policies as well as the arithmetic inputs, so a fresh-but-forbidden
+/// attestation must still be refused. No generated case may be admitted because
+/// of an arithmetic wrap.
+#[test]
+fn is_safe_masked_property_u64_extremes_seeded() {
+    let (env, client, _) = setup();
+    let seed = 0x5EED_0352_0000_0002u64;
+    let mut state = seed;
+    let masks = [
+        0u32,
+        POLICY_MASK_CONFISCATION_ONLY,
+        POLICY_MASK_FREEZE_INCLUSIVE,
+        u32::MAX,
+    ];
+
+    for case in 0..256u32 {
+        let asset = Address::generate(&env);
+        let attested_at = extreme_u64(&mut state);
+        let max_age = extreme_u64(&mut state);
+        let now = match splitmix64(&mut state) % 6 {
+            0 => attested_at,
+            1 => attested_at.saturating_sub(1),
+            2 => attested_at.saturating_add(1),
+            3 => u64::MAX,
+            4 => u64::MAX - 1,
+            _ => splitmix64(&mut state) % 2_000,
+        };
+        let flags = match splitmix64(&mut state) % 3 {
+            0 => 0u32,
+            1 => MECH_AUTH_REQUIRED,
+            _ => MECH_AUTH_REVOCABLE,
+        };
+        let forbidden = masks[(splitmix64(&mut state) % masks.len() as u64) as usize];
+
+        env.ledger().set_timestamp(attested_at);
+        client.attest(&asset, &SEVERITY_CLEAR, &flags, &hash(&env));
+        env.ledger().set_timestamp(now);
+
+        let age = now.saturating_sub(attested_at);
+        let fresh = max_age == 0 || age <= max_age;
+        let expected = fresh && flags & forbidden == 0;
+        let actual = client.is_safe_masked(&asset, &forbidden, &max_age);
+
+        assert_eq!(
+            actual, expected,
+            "seed={seed:#x} case={case} attested_at={attested_at} now={now} max_age={max_age} flags={flags} forbidden={forbidden} age={age}"
+        );
+
+        let wrapped_age = now.wrapping_sub(attested_at);
+        if wrapped_age != age {
+            assert!(
+                now < attested_at,
+                "seed={seed:#x} case={case} unexpected wrap direction"
+            );
+            assert!(
+                wrapped_age > age,
+                "seed={seed:#x} case={case} wrap was smaller than saturating age"
+            );
+            assert_eq!(
+                actual, expected,
+                "seed={seed:#x} case={case} wrap changed the answer"
+            );
+        }
+    }
+}
+
 /// Contract error discriminants are ABI documented in docs/integrating.md and live results.
 /// Reordering or changing discriminants silently breaks integrator error handling.
 #[test]
@@ -604,6 +923,7 @@ fn error_code_values_are_abi() {
     assert_eq!(Error::NotAttested as u32, 5);
     assert_eq!(Error::NoPendingAdmin as u32, 6);
     assert_eq!(Error::BatchTooLarge as u32, 7);
+    assert_eq!(Error::InvalidAsset as u32, 8);
 }
 
 /// A successful revoke emits one event with topics ("revoke", asset).
@@ -644,6 +964,172 @@ fn revoke_publishes_no_event_on_rejection() {
         env.events().all().filter_by_contract(&client.address),
         vec![&env, /* empty: a failed revoke must not emit an event */],
     );
+}
+
+/// revoke_many is all-or-nothing: if any asset in the batch is not currently
+/// attested, the entire batch fails with Error::NotAttested and no attestation is removed.
+#[test]
+fn revoke_many_all_or_nothing_if_one_missing() {
+    let (env, client, _) = setup();
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let a3 = Address::generate(&env);
+    let missing = Address::generate(&env);
+
+    client.attest(&a1, &SEVERITY_CLEAR, &0, &hash(&env));
+    client.attest(&a2, &SEVERITY_CLEAR, &0, &hash(&env));
+    client.attest(&a3, &SEVERITY_CLEAR, &0, &hash(&env));
+
+    let batch = vec![&env, a1.clone(), a2.clone(), missing, a3.clone()];
+    let res = client.try_revoke_many(&batch);
+    assert_eq!(res, Err(Ok(Error::NotAttested)));
+
+    // None were removed
+    assert!(client.get_safety(&a1).is_some());
+    assert!(client.get_safety(&a2).is_some());
+    assert!(client.get_safety(&a3).is_some());
+}
+
+/// A batch larger than MAX_BATCH_SIZE is rejected with BatchTooLarge.
+#[test]
+fn revoke_many_over_cap_is_rejected() {
+    let (env, client, _) = setup();
+    let mut batch = Vec::new(&env);
+    for _ in 0..MAX_BATCH_SIZE + 1 {
+        batch.push_back(Address::generate(&env));
+    }
+    let res = client.try_revoke_many(&batch);
+    assert_eq!(res, Err(Ok(Error::BatchTooLarge)));
+}
+
+/// revoke_many emits exactly one Revoked event per revoked asset.
+#[test]
+fn revoke_many_emits_one_event_per_element() {
+    let (env, client, _) = setup();
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+
+    client.attest(&a1, &SEVERITY_CLEAR, &0, &hash(&env));
+    client.attest(&a2, &SEVERITY_CLEAR, &0, &hash(&env));
+
+    env.ledger().set_timestamp(9_999);
+    let batch = vec![&env, a1.clone(), a2.clone()];
+    client.revoke_many(&batch);
+
+    let mut d1 = Map::<Symbol, soroban_sdk::Val>::new(&env);
+    d1.set(Symbol::new(&env, "revoked_at"), 9_999u64.into_val(&env));
+    let mut d2 = Map::<Symbol, soroban_sdk::Val>::new(&env);
+    d2.set(Symbol::new(&env, "revoked_at"), 9_999u64.into_val(&env));
+
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        vec![
+            &env,
+            (
+                client.address.clone(),
+                (symbol_short!("revoke"), a1).into_val(&env),
+                d1.into_val(&env),
+            ),
+            (
+                client.address.clone(),
+                (symbol_short!("revoke"), a2).into_val(&env),
+                d2.into_val(&env),
+            ),
+        ],
+    );
+}
+
+/// An empty batch succeeds and writes nothing.
+#[test]
+fn revoke_many_empty_batch_succeeds_and_does_nothing() {
+    let (env, client, _) = setup();
+    let empty = Vec::new(&env);
+    client.revoke_many(&empty);
+
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        vec![&env],
+    );
+}
+
+#[test]
+fn revoke_many_before_init_returns_not_initialized() {
+    let env = Env::default();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+
+    let res = client.try_revoke_many(&Vec::new(&env));
+    assert_eq!(res, Err(Ok(Error::NotInitialized)));
+}
+
+#[test]
+fn revoke_many_rejects_unauthorized_caller() {
+    let env = Env::default();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    let caller = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let batch = vec![&env, asset.clone()];
+
+    let err = client
+        .mock_auths(&[MockAuth {
+            address: &caller,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "revoke_many",
+                args: (&batch,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_revoke_many(&batch)
+        .expect_err("non-admin must be rejected");
+
+    assert!(err.is_err());
+}
+
+/// A batch of exactly MAX_BATCH_SIZE is accepted and extends the instance TTL.
+#[test]
+fn revoke_many_size_bound_is_measured_and_holds_headroom() {
+    let (env, client, _) = setup();
+    let mut batch = Vec::new(&env);
+    for _ in 0..MAX_BATCH_SIZE {
+        let asset = Address::generate(&env);
+        client.attest(&asset, &SEVERITY_MEDIUM, &0, &hash(&env));
+        batch.push_back(asset);
+    }
+
+    client.revoke_many(&batch);
+
+    let r = env.cost_estimate().resources();
+    let footprint = r.disk_read_entries + r.memory_read_entries + r.write_entries;
+
+    assert!(
+        r.contract_events_size_bytes <= 16_384,
+        "event bytes {} exceed the 16 384 budget",
+        r.contract_events_size_bytes
+    );
+    assert!(
+        r.write_entries <= 200,
+        "write entries {} exceed 200",
+        r.write_entries
+    );
+    assert!(footprint <= 400, "footprint entries {footprint} exceed 400");
+    assert!(
+        r.write_bytes <= 132_096,
+        "write bytes {} exceed 132 096",
+        r.write_bytes
+    );
+    assert!(
+        r.instructions <= 400_000_000,
+        "instructions exceed 400 000 000"
+    );
+    assert!(r.mem_bytes <= 41_943_040, "memory exceeds 41 943 040");
+
+    let max = max_ttl(&env, &client);
+    assert_eq!(instance_ttl(&env, &client), max);
 }
 
 // ---------------------------------------------------------------------------
@@ -712,6 +1198,58 @@ fn ttl_revoke_extends_instance_to_network_max() {
     assert_eq!(instance_ttl(&env, &client), max - 10_000);
 
     client.revoke(&asset);
+    assert_eq!(instance_ttl(&env, &client), max);
+}
+
+/// transfer_admin and accept_admin are writes and extend the instance TTL
+/// to the network maximum, matching the other write entrypoints.
+#[test]
+fn ttl_admin_transfer_entrypoints_extend_instance_to_network_max() {
+    let env = Env::default();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.init(&a);
+
+    let max = max_ttl(&env, &client);
+
+    // Advance sequence: instance TTL decays.
+    let seq = env.ledger().sequence();
+    env.ledger().set_sequence_number(seq + 10_000);
+    assert_eq!(instance_ttl(&env, &client), max - 10_000);
+
+    // transfer_admin extends instance TTL to max.
+    client
+        .mock_auths(&[MockAuth {
+            address: &a,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "transfer_admin",
+                args: (&b,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .transfer_admin(&b);
+    assert_eq!(instance_ttl(&env, &client), max);
+
+    // Advance sequence again.
+    let seq2 = env.ledger().sequence();
+    env.ledger().set_sequence_number(seq2 + 10_000);
+    assert_eq!(instance_ttl(&env, &client), max - 10_000);
+
+    // accept_admin extends instance TTL to max.
+    client
+        .mock_auths(&[MockAuth {
+            address: &b,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "accept_admin",
+                args: ().into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .accept_admin();
     assert_eq!(instance_ttl(&env, &client), max);
 }
 
@@ -906,8 +1444,9 @@ fn batch_reads_match_single_write_path() {
 }
 
 /// A batch is written in the order it was given, and each element publishes its
-/// own `Attested` event with the same schema a single `attest` uses. An indexer
-/// subscribed by asset therefore needs no batch-specific decoding path.
+/// own complete `Attested` event with the same schema a single `attest` uses.
+/// An indexer subscribed by asset therefore needs no batch-specific decoding
+/// path.
 #[test]
 fn batch_emits_one_event_per_element() {
     let (env, client, _) = setup();
@@ -923,15 +1462,25 @@ fn batch_emits_one_event_per_element() {
 
     let mut clear_data = Map::<Symbol, soroban_sdk::Val>::new(&env);
     clear_data.set(Symbol::new(&env, "attested_at"), 2_000u64.into_val(&env));
+    clear_data.set(
+        Symbol::new(&env, "evidence_hash"),
+        hash(&env).into_val(&env),
+    );
     clear_data.set(Symbol::new(&env, "flags"), 0u32.into_val(&env));
+    clear_data.set(Symbol::new(&env, "preimage_version"), 4u32.into_val(&env));
     clear_data.set(Symbol::new(&env, "severity"), SEVERITY_CLEAR.into_val(&env));
 
     let mut low_data = Map::<Symbol, soroban_sdk::Val>::new(&env);
     low_data.set(Symbol::new(&env, "attested_at"), 2_000u64.into_val(&env));
     low_data.set(
+        Symbol::new(&env, "evidence_hash"),
+        hash(&env).into_val(&env),
+    );
+    low_data.set(
         Symbol::new(&env, "flags"),
         MECH_AUTH_REQUIRED.into_val(&env),
     );
+    low_data.set(Symbol::new(&env, "preimage_version"), 4u32.into_val(&env));
     low_data.set(Symbol::new(&env, "severity"), SEVERITY_LOW.into_val(&env));
 
     assert_eq!(
@@ -1194,20 +1743,13 @@ fn attest_many_rejects_unauthorized_caller() {
 ///
 /// `Env::default` enforces `InvocationResourceLimits::mainnet()`, which is
 /// identical to the live testnet settings read on 2026-09-27 with
-/// `stellar network settings --network testnet` (protocol 28). So if the cap
-/// were too high, `attest_many` would panic here exactly as the transaction
-/// would fail on the network — which is what happened during development at
-/// 100 elements (`contract events size bytes: 20000 > 16384`), and is why the
-/// cap is not 100.
+/// `stellar network settings --network testnet` (protocol 28). The event now
+/// includes evidence_hash and preimage_version, so this test measures its
+/// actual encoded size and asserts the cap leaves at least one third of the
+/// event budget unused.
 ///
-/// | Limit | Live network | A full 50-element batch |
-/// | --- | --- | --- |
-/// | contract event bytes | 16 384 | 10 000 (61%) — binding |
-/// | ledger entries written | 200 | 51 |
-/// | transaction footprint entries | 400 | 105 |
-/// | bytes written | 132 096 | 14 072 |
-/// | instructions | 400 000 000 | 3 275 513 |
-/// | memory | 41 943 040 | 514 609 |
+/// Resource ceilings are read from the test host; the event-byte measurement
+/// is asserted below against the live 16 384-byte event limit.
 #[test]
 fn batch_size_bound_is_measured_and_holds_headroom() {
     let (env, client, _) = setup();
@@ -1258,19 +1800,10 @@ fn batch_size_bound_is_measured_and_holds_headroom() {
         r.mem_bytes
     );
 
-    // The event budget is the binding constraint, and what makes it bind is the
-    // per-element `Attested` event. Pin the unit cost so the derivation above
-    // fails loudly if the event schema grows, rather than the cap becoming
-    // quietly wrong.
-    assert_eq!(
-        r.contract_events_size_bytes,
-        200 * MAX_BATCH_SIZE,
-        "per-event cost changed; MAX_BATCH_SIZE and the doc table must be re-derived"
-    ); // The cap must use no more than two thirds of the tightest budget, and stay
-       // under the ceiling that budget imposes. At 50 elements the batch costs
-       // 10 000 of 16 384 event bytes, against a hard ceiling of 81 elements.
+    // The cap must use no more than two thirds of the event budget, leaving
+    // headroom if the event schema grows later.
     let event_budget: u32 = 16_384;
-    let per_event = r.contract_events_size_bytes / MAX_BATCH_SIZE;
+    let per_event = r.contract_events_size_bytes.div_ceil(MAX_BATCH_SIZE);
     let hard_ceiling = event_budget / per_event;
     assert!(
         MAX_BATCH_SIZE * per_event * 3 <= event_budget * 2,
@@ -1375,6 +1908,304 @@ fn attestations_survive_admin_transfer_and_follow_the_new_admin() {
     assert!(client.get_safety(&other).is_some());
 }
 
+#[test]
+fn admin_and_pending_admin_getters_reflect_lifecycle() {
+    let env = Env::default();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+
+    // Before init: both return None
+    assert_eq!(client.admin(), None);
+    assert_eq!(client.pending_admin(), None);
+
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.init(&a);
+
+    // After init: admin is Some(a), pending_admin is None
+    assert_eq!(client.admin(), Some(a.clone()));
+    assert_eq!(client.pending_admin(), None);
+
+    // Transfer initiated: admin is still Some(a), pending_admin is Some(b)
+    client
+        .mock_auths(&[MockAuth {
+            address: &a,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "transfer_admin",
+                args: (&b,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .transfer_admin(&b);
+
+    assert_eq!(client.admin(), Some(a));
+    assert_eq!(client.pending_admin(), Some(b.clone()));
+
+    // Transfer accepted: admin is Some(b), pending_admin is cleared back to None
+    client
+        .mock_auths(&[MockAuth {
+            address: &b,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "accept_admin",
+                args: ().into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .accept_admin();
+
+    assert_eq!(client.admin(), Some(b));
+    assert_eq!(client.pending_admin(), None);
+}
+
+/// Only the current admin may nominate a successor. The `MockAuth` grants the
+/// intruder authorization for this very call, so the rejection below is the
+/// contract's `require_auth` on the stored admin and not an artefact of the
+/// harness — without it (mutation R-M6) the call succeeds.
+///
+/// The probe after the rejection is what makes the state observable: if the
+/// nomination had landed, `accept_admin` would promote the proposed address,
+/// so a refusal with `NoPendingAdmin` proves nothing was written. This test
+/// also keeps `transfer_admin` honest about its caller in a way the happy-path
+/// transfer in `attestations_survive_admin_transfer_and_follow_the_new_admin`
+/// cannot: that test mocks auth for the admin, and an entrypoint with
+/// `require_auth` deleted passes it unchanged.
+#[test]
+fn transfer_admin_rejects_unauthorized_caller() {
+    let env = Env::default();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    let intruder = Address::generate(&env);
+    let proposed = Address::generate(&env);
+
+    let err = client
+        .mock_auths(&[MockAuth {
+            address: &intruder,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "transfer_admin",
+                args: (&proposed,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_transfer_admin(&proposed)
+        .expect_err("a non-admin must not nominate a pending admin");
+    // As in `revoke_rejects_unauthorized_caller`, the rejection is the host's
+    // auth error rather than a contract `Error`; what matters is that it is one.
+    assert!(err.is_err());
+
+    // Nothing was written: there is no pending nomination to accept.
+    env.mock_all_auths();
+    let err = client
+        .try_accept_admin()
+        .expect_err("the rejected nomination must leave no pending admin");
+    assert_eq!(err, Ok(Error::NoPendingAdmin));
+}
+
+/// A completed transfer consumes the pending nomination. After `accept_admin`,
+/// a replay — by the new admin or anyone holding their key — must fail with
+/// `NoPendingAdmin` instead of re-running the promotion: an accepted
+/// nomination is gone, not merely superseded. Removing the cleanup
+/// (mutation R-M7) leaves the pending address set, and the replay below
+/// succeeds instead of failing.
+#[test]
+fn accept_admin_consumes_the_pending_nomination() {
+    let (env, client, _admin) = setup();
+    let successor = Address::generate(&env);
+
+    client.transfer_admin(&successor);
+    client.accept_admin();
+
+    // The promotion happened and the nomination it consumed is gone.
+    let err = client
+        .try_accept_admin()
+        .expect_err("a pending nomination must not survive its own acceptance");
+    assert_eq!(err, Ok(Error::NoPendingAdmin));
+
+    // The slot is reusable: a later nomination is written, consumed, and
+    // consumed only once, so the cleanup is not "remove on first transfer".
+    let later = Address::generate(&env);
+    client.transfer_admin(&later);
+    client.accept_admin();
+    let err = client
+        .try_accept_admin()
+        .expect_err("the second nomination must be consumed by its acceptance");
+    assert_eq!(err, Ok(Error::NoPendingAdmin));
+}
+
+/// A registry that has never seen a nomination must refuse `accept_admin` with
+/// `NoPendingAdmin`, not succeed quietly and not fail on auth. This is the
+/// plain form of the state the probes in
+/// `transfer_admin_rejects_unauthorized_caller` and
+/// `accept_admin_consumes_the_pending_nomination` meet as a residue: here the
+/// slot starts empty, so a mutated `accept_admin` that invents an admin (or
+/// reads an uncleared slot as present) is caught on a fresh registry too.
+#[test]
+fn accept_admin_without_a_pending_nomination_returns_no_pending_admin() {
+    let (_env, client, _admin) = setup();
+
+    let err = client
+        .try_accept_admin()
+        .expect_err("accept without a nomination must be refused");
+    assert_eq!(err, Ok(Error::NoPendingAdmin));
+}
+
+/// Only the nominated address may complete the transfer. The `MockAuth` grants
+/// the intruder authorization for this very call, so the rejection below is
+/// the contract's `require_auth` on the stored `PendingAdmin` and not an
+/// artefact of the harness — without it (mutation R-M9) the call succeeds and
+/// the promotion happens on the intruder's initiative. Admin rotation decides
+/// who may write attestations, so "the wrong key cannot turn the lock" is the
+/// property, and the probe after the rejection shows what the failed accept
+/// left behind: the nomination still belongs to the successor, who completes
+/// it, and the intruder never holds the role.
+#[test]
+fn accept_admin_rejects_a_caller_other_than_the_pending_admin() {
+    let env = Env::default();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    env.mock_all_auths();
+    let successor = Address::generate(&env);
+    client.transfer_admin(&successor);
+
+    let intruder = Address::generate(&env);
+    let err = client
+        .mock_auths(&[MockAuth {
+            address: &intruder,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "accept_admin",
+                args: ().into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_accept_admin()
+        .expect_err("only the pending admin may accept the transfer");
+    // As in `transfer_admin_rejects_unauthorized_caller`, the rejection is the
+    // host's auth error rather than a contract `Error`; what matters is that
+    // it is one and that it changed nothing.
+    assert!(err.is_err());
+
+    // The failed accept consumed nothing: the successor's own nomination is
+    // still the one in the slot, and completing it installs the successor.
+    env.mock_all_auths();
+    client.accept_admin();
+
+    // The intruder never held the role: a write under the intruder's own
+    // explicit authorization is still refused, while the successor's lands.
+    let asset = Address::generate(&env);
+    let err = client
+        .mock_auths(&[MockAuth {
+            address: &intruder,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "attest",
+                args: (&asset, SEVERITY_CLEAR, 0u32, hash(&env)).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env))
+        .expect_err("the intruder must not gain the admin role");
+    assert!(err.is_err());
+
+    client
+        .mock_auths(&[MockAuth {
+            address: &successor,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "attest",
+                args: (&asset, SEVERITY_CLEAR, 0u32, hash(&env)).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env));
+    assert!(client.get_safety(&asset).is_some());
+}
+
+/// A second nomination replaces the first; it does not queue behind it and it
+/// does not merge with it. The superseded address must find the door locked —
+/// its own authorization no longer matches the stored `PendingAdmin` — and the
+/// superseding one must find it open, after which the nomination is consumed
+/// as usual. Writing `PendingAdmin` only when the slot is empty (mutation
+/// R-M10) makes the first nomination sticky: the superseded address would
+/// still accept, and the assertion below that its accept fails is the catch.
+/// The final probes tie the completed transfer to the role itself: the old
+/// admin loses `attest`, the superseding admin gains it.
+#[test]
+fn second_transfer_admin_nomination_supersedes_the_first() {
+    let env = Env::default();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+    env.mock_all_auths();
+
+    let first = Address::generate(&env);
+    let superseding = Address::generate(&env);
+    client.transfer_admin(&first);
+    client.transfer_admin(&superseding);
+
+    let err = client
+        .mock_auths(&[MockAuth {
+            address: &first,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "accept_admin",
+                args: ().into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_accept_admin()
+        .expect_err("a superseded nomination must not be acceptable");
+    assert!(err.is_err());
+
+    // The slot holds exactly one nomination — the second one. It accepts, and
+    // is consumed, exactly as an uncontested nomination would be.
+    env.mock_all_auths();
+    client.accept_admin();
+    let err = client
+        .try_accept_admin()
+        .expect_err("the superseding nomination must be consumed by its acceptance");
+    assert_eq!(err, Ok(Error::NoPendingAdmin));
+
+    // The role followed the nomination that was accepted: the old admin's
+    // write is refused, the superseding admin's lands.
+    let asset = Address::generate(&env);
+    let err = client
+        .mock_auths(&[MockAuth {
+            address: &admin,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "attest",
+                args: (&asset, SEVERITY_CLEAR, 0u32, hash(&env)).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env))
+        .expect_err("the old admin must not hold the role after any accept");
+    assert!(err.is_err());
+
+    client
+        .mock_auths(&[MockAuth {
+            address: &superseding,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "attest",
+                args: (&asset, SEVERITY_CLEAR, 0u32, hash(&env)).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env));
+    assert!(client.get_safety(&asset).is_some());
+}
+
 /// `attest_many` is all-or-nothing (threat model class 3). The fixed-position
 /// test above covers one size and one position; this sweeps batch size
 /// (1…[`MAX_BATCH_SIZE`]), the position of the invalid element, and the kind of
@@ -1466,6 +2297,101 @@ fn attest_many_is_all_or_nothing_over_generated_batches() {
     );
 }
 
+/// `transfer_admin` publishes exactly one `admin_transfer_proposed` event:
+/// the proposing admin is a topic, the proposed successor and the timestamp
+/// are in the data map, and the admin role itself is unchanged.
+#[test]
+fn transfer_admin_emits_admin_transfer_proposed() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    client.init(&admin);
+
+    env.ledger().set_timestamp(4_321);
+    client.transfer_admin(&new_admin);
+
+    let mut data = Map::<Symbol, soroban_sdk::Val>::new(&env);
+    data.set(Symbol::new(&env, "at"), 4_321u64.into_val(&env));
+    data.set(
+        Symbol::new(&env, "new_admin"),
+        new_admin.clone().into_val(&env),
+    );
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        vec![
+            &env,
+            (
+                client.address.clone(),
+                (Symbol::new(&env, "admin_transfer_proposed"), admin.clone()).into_val(&env),
+                data.into_val(&env),
+            ),
+        ],
+    );
+
+    let stored_pending: Option<Address> = env.as_contract(&client.address, || {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    });
+    assert_eq!(stored_pending, Some(new_admin));
+    let stored_admin: Address = env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin unchanged")
+    });
+    assert_eq!(stored_admin, admin);
+}
+
+/// `accept_admin` publishes exactly one `admin_transferred` event: the
+/// replaced admin is a topic, the new admin and the timestamp are in the data
+/// map, the pending entry is cleared, and the new admin is stored.
+#[test]
+fn accept_admin_emits_admin_transferred() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(SafetyRegistry, ());
+    let client = SafetyRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    client.init(&admin);
+    client.transfer_admin(&new_admin);
+
+    env.ledger().set_timestamp(4_321);
+    client.accept_admin();
+
+    let mut data = Map::<Symbol, soroban_sdk::Val>::new(&env);
+    data.set(Symbol::new(&env, "at"), 4_321u64.into_val(&env));
+    data.set(
+        Symbol::new(&env, "new_admin"),
+        new_admin.clone().into_val(&env),
+    );
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        vec![
+            &env,
+            (
+                client.address.clone(),
+                (Symbol::new(&env, "admin_transferred"), admin.clone()).into_val(&env),
+                data.into_val(&env),
+            ),
+        ],
+    );
+
+    let stored_admin: Address = env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("new admin stored")
+    });
+    assert_eq!(stored_admin, new_admin);
+    let stored_pending: Option<Address> = env.as_contract(&client.address, || {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    });
+    assert_eq!(stored_pending, None);
+}
+
 // ---------------------------------------------------------------------------
 // Interface version (#332) and batch read (#331)
 // ---------------------------------------------------------------------------
@@ -1478,9 +2404,55 @@ fn version_returns_interface_version() {
 
 /// The interface version is an ABI constant: it starts at 1 and only moves on
 /// a deliberate ABI change, which must be mirrored in docs/contract-interface.md.
+///
+/// Version 2 is the #349 change — `Error::InvalidAsset` joined the error set.
+/// Version 3 is the #284 change: the stored `Safety` gained `preimage_version`,
+/// so a reader can tell which evidence encoding its `evidence_hash` used.
+/// Version 4 is the #567 change: `Quorum::InvalidArguments` joined the enum.
+/// Version 5 is the #565 change: `Attested` carries the complete stored value.
 #[test]
 fn interface_version_is_abi() {
-    assert_eq!(INTERFACE_VERSION, 1);
+    assert_eq!(INTERFACE_VERSION, 5);
+}
+
+/// A bump that is not recorded leaves a consumer holding `version() == N` with
+/// no way to learn what N changed. The rustdoc on `INTERFACE_VERSION` points at
+/// the doc's version history, so this test holds the two together: every
+/// version up to and including the constant must have a row there.
+#[test]
+fn interface_version_history_is_documented() {
+    const DOC: &str = include_str!("../../../../docs/contract-interface.md");
+    let after_heading = DOC
+        .split_once("### Version history")
+        .expect("docs/contract-interface.md has no \"### Version history\" section")
+        .1;
+    let section = after_heading
+        .split("\n### ")
+        .next()
+        .unwrap_or(after_heading);
+
+    // Version rows are the table rows whose first cell is the version number.
+    // Other tables in the section (the error-code table follows it) do not
+    // start with a numeric first cell, so they are ignored.
+    let mut documented: std::vec::Vec<u32> = std::vec::Vec::new();
+    for line in section.lines() {
+        let Some(cells) = line.strip_prefix("| ") else {
+            continue;
+        };
+        let Some((first, _)) = cells.split_once(" |") else {
+            continue;
+        };
+        if let Ok(version) = first.trim().parse::<u32>() {
+            documented.push(version);
+        }
+    }
+
+    for version in 1..=INTERFACE_VERSION {
+        assert!(
+            documented.contains(&version),
+            "INTERFACE_VERSION is {INTERFACE_VERSION}, but version {version} has no row in the version history in docs/contract-interface.md"
+        );
+    }
 }
 
 /// Results come back in the order the assets were asked for, and an asset that
@@ -1609,4 +2581,596 @@ fn get_safety_many_cost_at_the_bound() {
         "instructions exceed 400 000 000"
     );
     assert!(r.mem_bytes <= 41_943_040, "memory exceeds 41 943 040");
+}
+
+const COST_BASELINE: &str = include_str!("../cost-baseline.json");
+const COST_TOLERANCE_PERCENT: i64 = 10;
+
+#[derive(Clone, Copy, Debug)]
+struct Cost {
+    instructions: i64,
+    mem_bytes: i64,
+    disk_read_bytes: i64,
+    write_bytes: i64,
+}
+
+fn invocation_cost(env: &Env) -> Cost {
+    let r = env.cost_estimate().resources();
+    Cost {
+        instructions: r.instructions,
+        mem_bytes: r.mem_bytes,
+        disk_read_bytes: i64::from(r.disk_read_bytes),
+        write_bytes: i64::from(r.write_bytes),
+    }
+}
+
+fn cost_scenarios() -> std::vec::Vec<(&'static str, Cost)> {
+    let mut costs = std::vec::Vec::new();
+
+    let (env, client, _) = cost_setup();
+    env.ledger().set_timestamp(1_234);
+    let asset = Address::generate(&env);
+    client.attest(&asset, &SEVERITY_MEDIUM, &MECH_AUTH_REVOCABLE, &hash(&env));
+    costs.push(("attest", invocation_cost(&env)));
+
+    let (env, client, _) = cost_setup();
+    env.ledger().set_timestamp(1_234);
+    let mut batch = Vec::new(&env);
+    for _ in 0..MAX_BATCH_SIZE {
+        batch.push_back(att(
+            &env,
+            &Address::generate(&env),
+            SEVERITY_MEDIUM,
+            MECH_AUTH_REVOCABLE,
+        ));
+    }
+    client.attest_many(&batch);
+    costs.push(("attest_many_30", invocation_cost(&env)));
+
+    let (env, client, _) = cost_setup();
+    env.ledger().set_timestamp(1_234);
+    let asset = Address::generate(&env);
+    client.attest(&asset, &SEVERITY_MEDIUM, &MECH_AUTH_REVOCABLE, &hash(&env));
+    let _ = client.get_safety(&asset);
+    costs.push(("get_safety", invocation_cost(&env)));
+
+    let (env, client, _) = cost_setup();
+    env.ledger().set_timestamp(1_234);
+    let asset = Address::generate(&env);
+    client.attest(&asset, &SEVERITY_MEDIUM, &MECH_AUTH_REVOCABLE, &hash(&env));
+    let _ = client.is_safe(&asset, &SEVERITY_MEDIUM, &0);
+    costs.push(("is_safe", invocation_cost(&env)));
+
+    let (env, client, _) = cost_setup();
+    env.ledger().set_timestamp(1_234);
+    let asset = Address::generate(&env);
+    client.attest(&asset, &SEVERITY_MEDIUM, &MECH_AUTH_REVOCABLE, &hash(&env));
+    let _ = client.is_safe_masked(&asset, &POLICY_MASK_FREEZE_INCLUSIVE, &0);
+    costs.push(("is_safe_masked", invocation_cost(&env)));
+
+    costs
+}
+
+#[test]
+fn entrypoint_costs_are_within_the_recorded_baseline() {
+    let measured = cost_scenarios();
+
+    if std::env::var("UPDATE_COST_BASELINE").as_deref() == Ok("1") {
+        let mut entrypoints = serde_json::Map::new();
+        for (name, cost) in &measured {
+            entrypoints.insert(
+                std::string::String::from(*name),
+                serde_json::json!({
+                    "instructions": cost.instructions,
+                    "mem_bytes": cost.mem_bytes,
+                    "disk_read_bytes": cost.disk_read_bytes,
+                    "write_bytes": cost.write_bytes,
+                }),
+            );
+        }
+        let document = serde_json::json!({
+            "tolerance_percent": COST_TOLERANCE_PERCENT,
+            "entrypoints": entrypoints,
+        });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cost-baseline.json");
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&document).expect("serialize cost baseline") + "\n",
+        )
+        .expect("write cost baseline");
+        return;
+    }
+
+    let baseline: serde_json::Value =
+        serde_json::from_str(COST_BASELINE).expect("parse cost-baseline.json");
+    let tolerance = baseline["tolerance_percent"]
+        .as_i64()
+        .unwrap_or(COST_TOLERANCE_PERCENT);
+
+    for (name, cost) in &measured {
+        let entry = &baseline["entrypoints"][name];
+        for (metric, actual) in [
+            ("instructions", cost.instructions),
+            ("mem_bytes", cost.mem_bytes),
+            ("disk_read_bytes", cost.disk_read_bytes),
+            ("write_bytes", cost.write_bytes),
+        ] {
+            let recorded = entry[metric]
+                .as_i64()
+                .unwrap_or_else(|| panic!("cost-baseline.json has no {metric} for {name}"));
+            let limit = if recorded == 0 {
+                0
+            } else {
+                recorded + recorded * tolerance / 100
+            };
+            assert!(
+                actual <= limit,
+                "{name} {metric} regressed: baseline {recorded}, current {actual}, limit {limit} ({tolerance}% tolerance)"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scheme C: Consumer-chosen quorum attestation (#329)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn quorum_deduplicates_attestors_and_cannot_inflate_threshold() {
+    let (env, client, admin) = setup();
+    let asset = Address::generate(&env);
+
+    client.attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env));
+
+    // Passing the same attestor (admin) multiple times must be deduplicated to 1.
+    // If threshold is 2, a duplicated single attestor cannot satisfy it.
+    let attestors = vec![&env, admin.clone(), admin.clone(), admin.clone()];
+    let res = client.quorum(&asset, &attestors, &2, &0);
+    assert_eq!(res, Quorum::InvalidArguments);
+
+    // Threshold 1 passes with the deduplicated single attestor
+    let res1 = client.quorum(&asset, &attestors, &1, &0);
+    assert_eq!(
+        res1,
+        Quorum::Met(Safety {
+            severity: SEVERITY_CLEAR,
+            flags: 0,
+            evidence_hash: hash(&env),
+            attested_at: env.ledger().timestamp(),
+            preimage_version: 4,
+        })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #567: invalid arguments are distinguishable from zero responders
+// ---------------------------------------------------------------------------
+
+#[test]
+fn quorum_zero_threshold_is_invalid_arguments() {
+    let (env, client, admin) = setup();
+    let asset = Address::generate(&env);
+    client.attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env));
+
+    let attestors = vec![&env, admin];
+    assert_eq!(
+        client.quorum(&asset, &attestors, &0, &0),
+        Quorum::InvalidArguments
+    );
+    assert!(!client.is_safe_quorum(&asset, &attestors, &0, &SEVERITY_CLEAR, &0));
+}
+
+#[test]
+fn quorum_threshold_above_deduplicated_set_is_invalid_arguments() {
+    let (env, client, admin) = setup();
+    let asset = Address::generate(&env);
+    let other = Address::generate(&env);
+    client.attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env));
+
+    // Threshold above the raw set.
+    let attestors = vec![&env, admin.clone(), other.clone()];
+    assert_eq!(
+        client.quorum(&asset, &attestors, &3, &0),
+        Quorum::InvalidArguments
+    );
+
+    // Valid for the raw list (3 entries) but too large once deduplicated (2).
+    let with_dupes = vec![&env, admin.clone(), other.clone(), admin.clone()];
+    assert_eq!(
+        client.quorum(&asset, &with_dupes, &3, &0),
+        Quorum::InvalidArguments
+    );
+    assert!(!client.is_safe_quorum(&asset, &with_dupes, &3, &SEVERITY_CLEAR, &0));
+
+    // Empty set: any non-zero threshold exceeds it.
+    let empty: Vec<Address> = Vec::new(&env);
+    assert_eq!(
+        client.quorum(&asset, &empty, &1, &0),
+        Quorum::InvalidArguments
+    );
+}
+
+#[test]
+fn quorum_set_above_max_attestors_is_invalid_arguments() {
+    let (env, client, _admin) = setup();
+    let asset = Address::generate(&env);
+
+    let mut attestors = Vec::new(&env);
+    for _ in 0..(MAX_ATTESTORS + 1) {
+        attestors.push_back(Address::generate(&env));
+    }
+    assert_eq!(attestors.len(), MAX_ATTESTORS + 1);
+
+    assert_eq!(
+        client.quorum(&asset, &attestors, &1, &0),
+        Quorum::InvalidArguments
+    );
+    assert!(!client.is_safe_quorum(&asset, &attestors, &1, &SEVERITY_CLEAR, &0));
+}
+
+/// Valid arguments with no responders stay `Unavailable(0)`, so a caller can
+/// tell "my call is wrong" (`InvalidArguments`) from "attestors are silent".
+#[test]
+fn quorum_zero_responders_is_unavailable_not_invalid_arguments() {
+    let (env, client, _admin) = setup();
+    let asset = Address::generate(&env);
+
+    let attestors = vec![&env, Address::generate(&env), Address::generate(&env)];
+    let res = client.quorum(&asset, &attestors, &1, &0);
+    assert_eq!(res, Quorum::Unavailable(0));
+    assert_ne!(res, Quorum::InvalidArguments);
+
+    // Exactly MAX_ATTESTORS distinct attestors is still a valid call.
+    let mut at_bound = Vec::new(&env);
+    for _ in 0..MAX_ATTESTORS {
+        at_bound.push_back(Address::generate(&env));
+    }
+    assert_eq!(
+        client.quorum(&asset, &at_bound, &MAX_ATTESTORS, &0),
+        Quorum::Unavailable(0)
+    );
+}
+
+#[test]
+fn quorum_contested_and_unavailable_are_distinguishable_on_chain() {
+    let (env, client, admin) = setup();
+    let asset = Address::generate(&env);
+    let att2 = Address::generate(&env);
+    let att3 = Address::generate(&env);
+
+    // Write admin's attestation
+    client.attest(&asset, &SEVERITY_CLEAR, &0, &hash(&env));
+
+    // att2 writes a different severity via multi-attestor storage
+    env.as_contract(&client.address, || {
+        env.storage().persistent().set(
+            &DataKey::Attestation(att2.clone(), asset.clone()),
+            &Safety {
+                severity: SEVERITY_HIGH,
+                flags: MECH_CLAWBACK_ENABLED,
+                evidence_hash: hash(&env),
+                attested_at: env.ledger().timestamp(),
+                preimage_version: 4,
+            },
+        );
+    });
+
+    // 1 responding out of 3, threshold 2 -> Unavailable(1)
+    let attestors_unavailable = vec![&env, admin.clone(), att3.clone()];
+    let res_unavail = client.quorum(&asset, &attestors_unavailable, &2, &0);
+    assert_eq!(res_unavail, Quorum::Unavailable(1));
+
+    // 2 responding out of 2, threshold 2, but disagree -> Contested(2)
+    let attestors_contested = vec![&env, admin.clone(), att2.clone()];
+    let res_contested = client.quorum(&asset, &attestors_contested, &2, &0);
+    assert_eq!(res_contested, Quorum::Contested(2));
+
+    // Both are enum variants and distinguishable on chain
+    assert_ne!(res_unavail, res_contested);
+}
+
+#[test]
+fn quorum_conservative_aggregation_one_honest_attestor_prevents_admission() {
+    let (env, client, admin) = setup();
+    let asset = Address::generate(&env);
+    let malicious = Address::generate(&env);
+
+    // Honest attestor reports SEVERITY_HIGH and clawback
+    client.attest(&asset, &SEVERITY_HIGH, &MECH_CLAWBACK_ENABLED, &hash(&env));
+
+    // Malicious attestor claims SEVERITY_CLEAR and 0 flags
+    env.as_contract(&client.address, || {
+        env.storage().persistent().set(
+            &DataKey::Attestation(malicious.clone(), asset.clone()),
+            &Safety {
+                severity: SEVERITY_CLEAR,
+                flags: 0,
+                evidence_hash: hash(&env),
+                attested_at: env.ledger().timestamp(),
+                preimage_version: 4,
+            },
+        );
+    });
+
+    let attestors = vec![&env, admin.clone(), malicious.clone()];
+
+    // With conservative aggregation, maximum severity (HIGH) and union of flags are evaluated.
+    // A gate asking for max_severity <= MEDIUM will reject (false) because the honest attestor raised severity to HIGH.
+    assert!(!client.is_safe_quorum(&asset, &attestors, &2, &SEVERITY_MEDIUM, &0));
+
+    // Even if max_severity is HIGH, clawback is set in union of flags, so if max_severity were below HIGH it would reject.
+    // At HIGH, it is admitted:
+    assert!(client.is_safe_quorum(&asset, &attestors, &2, &SEVERITY_HIGH, &0));
+}
+
+/// Property test: conservative aggregation means one honest responding attestor reporting danger
+/// prevents admission across arbitrary combinations of responding attestor severities and thresholds.
+#[test]
+fn quorum_conservative_aggregation_property() {
+    let (env, client, admin) = setup();
+    let asset = Address::generate(&env);
+
+    // Honest attestor sets severity to HIGH (3)
+    client.attest(&asset, &SEVERITY_HIGH, &0, &hash(&env));
+
+    // Generate up to 5 other attestors with arbitrary severities (including 0, 1, 2)
+    let other_severities = [
+        SEVERITY_CLEAR,
+        SEVERITY_LOW,
+        SEVERITY_MEDIUM,
+        SEVERITY_CLEAR,
+        SEVERITY_LOW,
+    ];
+    let mut attestors = Vec::new(&env);
+    attestors.push_back(admin);
+
+    for (i, &sev) in other_severities.iter().enumerate() {
+        let att = Address::generate(&env);
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(
+                &DataKey::Attestation(att.clone(), asset.clone()),
+                &Safety {
+                    severity: sev,
+                    flags: 0,
+                    evidence_hash: hash(&env),
+                    attested_at: env.ledger().timestamp(),
+                    preimage_version: 4,
+                },
+            );
+        });
+        attestors.push_back(att);
+
+        // For any threshold from 1 to current set length:
+        // A gate requiring severity <= MEDIUM (2) MUST reject (return false)
+        // because the one honest attestor is in the set and its SEVERITY_HIGH (3) raises aggregate severity.
+        for thresh in 1..=attestors.len() {
+            assert!(
+                !client.is_safe_quorum(&asset, &attestors, &thresh, &SEVERITY_MEDIUM, &0),
+                "honest attestor reporting HIGH failed to prevent admission under threshold {thresh} at step {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn quorum_cost_at_the_bound() {
+    let (env, client, _admin) = setup();
+    let asset = Address::generate(&env);
+
+    let mut attestors = Vec::new(&env);
+    for _ in 0..MAX_ATTESTORS {
+        let att = Address::generate(&env);
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(
+                &DataKey::Attestation(att.clone(), asset.clone()),
+                &Safety {
+                    severity: SEVERITY_CLEAR,
+                    flags: 0,
+                    evidence_hash: hash(&env),
+                    attested_at: env.ledger().timestamp(),
+                    preimage_version: 4,
+                },
+            );
+        });
+        attestors.push_back(att);
+    }
+    assert_eq!(attestors.len(), MAX_ATTESTORS);
+
+    let res = client.quorum(&asset, &attestors, &MAX_ATTESTORS, &0);
+    assert_eq!(
+        res,
+        Quorum::Met(Safety {
+            severity: SEVERITY_CLEAR,
+            flags: 0,
+            evidence_hash: hash(&env),
+            attested_at: env.ledger().timestamp(),
+            preimage_version: 4,
+        })
+    );
+
+    let r = env.cost_estimate().resources();
+    let footprint = r.disk_read_entries + r.memory_read_entries + r.write_entries;
+
+    assert_eq!(r.contract_events_size_bytes, 0);
+    assert!(footprint <= 400, "footprint entries {footprint} exceed 400");
+    assert!(
+        r.instructions <= 400_000_000,
+        "instructions exceed 400 000 000"
+    );
+    assert!(r.mem_bytes <= 41_943_040, "memory exceeds 41 943 040");
+}
+
+// ---------------------------------------------------------------------------
+// quorum / is_safe_quorum must agree on who responds (#569)
+// ---------------------------------------------------------------------------
+
+/// Small seeded generator (splitmix64) so the property test is reproducible
+/// without a new dependency. A failing assertion prints the seed and case.
+struct SeededRng(u64);
+
+impl SeededRng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform-ish value in `0..n` (`n > 0`).
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn quorum_and_is_safe_quorum_agree_on_responders_property() {
+    const SEED: u64 = 0x5EED_0569;
+    const CASES: u64 = 200;
+    const NOW: u64 = 10_000;
+    // Larger than MAX_ATTESTORS so the over-bound path is exercised too.
+    const POOL: usize = 20;
+
+    let (env, client, _admin) = setup();
+    env.ledger().set_timestamp(NOW);
+
+    let pool: std::vec::Vec<Address> = (0..POOL).map(|_| Address::generate(&env)).collect();
+    let mut rng = SeededRng(SEED);
+
+    for case in 0..CASES {
+        let ctx = std::format!("seed={SEED:#x} case={case}");
+        let asset = Address::generate(&env);
+        let max_age_secs = if rng.below(3) == 0 {
+            0
+        } else {
+            1 + rng.below(2_000)
+        };
+
+        // Store a random attestation (or none) for each pool member. Values are
+        // written directly, so any severity/flags/age combination is reachable.
+        // Half the ages sit within one second of `max_age_secs` so the exact
+        // freshness boundary is exercised, not just far-from-it values.
+        let mut stored: std::vec::Vec<Option<Safety>> = std::vec::Vec::new();
+        for att in pool.iter() {
+            if rng.below(4) == 0 {
+                stored.push(None);
+                continue;
+            }
+            let age = if max_age_secs > 0 && rng.below(2) == 0 {
+                (max_age_secs - 1 + rng.below(3)).min(NOW)
+            } else {
+                rng.below(2_001)
+            };
+            let safety = Safety {
+                severity: rng.below(5) as u32,
+                flags: rng.below(64) as u32,
+                evidence_hash: hash(&env),
+                attested_at: NOW - age,
+                preimage_version: 4,
+            };
+            env.as_contract(&client.address, || {
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::Attestation(att.clone(), asset.clone()), &safety);
+            });
+            stored.push(Some(safety));
+        }
+
+        // Random attestor list, duplicates allowed, sometimes over the bound.
+        let len = rng.below(POOL as u64 + 1) as usize;
+        let mut picks: std::vec::Vec<usize> = std::vec::Vec::new();
+        let mut attestors = Vec::new(&env);
+        for _ in 0..len {
+            let idx = rng.below(POOL as u64) as usize;
+            picks.push(idx);
+            attestors.push_back(pool[idx].clone());
+        }
+        let threshold = rng.below(POOL as u64 + 2) as u32;
+        let ceiling = rng.below(5) as u32;
+
+        // Independent model of the rule.
+        let mut unique: std::vec::Vec<usize> = std::vec::Vec::new();
+        for i in picks.iter() {
+            if !unique.contains(i) {
+                unique.push(*i);
+            }
+        }
+        let in_bounds = threshold != 0
+            && threshold as usize <= unique.len()
+            && unique.len() <= MAX_ATTESTORS as usize;
+        let responders: std::vec::Vec<&Safety> = unique
+            .iter()
+            .filter_map(|i| stored[*i].as_ref())
+            .filter(|s| max_age_secs == 0 || NOW.saturating_sub(s.attested_at) <= max_age_secs)
+            .collect();
+        let count = responders.len() as u32;
+        let agg_severity = responders.iter().map(|s| s.severity).max().unwrap_or(0);
+        let agg_flags = responders.iter().fold(0u32, |f, s| f | s.flags);
+
+        // The shared routine itself counts what the model counts.
+        let shared = env.as_contract(&client.address, || {
+            SafetyRegistry::responding(&env, &asset, &attestors, threshold, max_age_secs)
+        });
+        match &shared {
+            None => assert!(!in_bounds, "responding rejected an in-bounds set; {ctx}"),
+            Some((n, list)) => {
+                assert!(in_bounds, "responding accepted an out-of-bounds set; {ctx}");
+                assert_eq!(*n, count, "responding count differs from model; {ctx}");
+                assert_eq!(list.len(), count, "responding list length differs; {ctx}");
+            }
+        }
+
+        let q = client.quorum(&asset, &attestors, &threshold, &max_age_secs);
+        let safe = client.is_safe_quorum(&asset, &attestors, &threshold, &ceiling, &max_age_secs);
+
+        // quorum reports the model's responder count wherever it reports one.
+        match &q {
+            Quorum::InvalidArguments => {
+                assert!(!in_bounds, "InvalidArguments for an in-bounds set; {ctx}");
+            }
+            Quorum::Unavailable(n) => {
+                assert!(in_bounds, "Unavailable for an out-of-bounds set; {ctx}");
+                assert_eq!(*n, count, "quorum Unavailable count; {ctx}");
+                assert!(count < threshold, "Unavailable with a quorum; {ctx}");
+            }
+            Quorum::Contested(n) => {
+                assert!(
+                    in_bounds && count >= threshold,
+                    "Contested without quorum; {ctx}"
+                );
+                assert_eq!(*n, count, "quorum Contested count; {ctx}");
+            }
+            Quorum::Met(s) => {
+                assert!(in_bounds && count >= threshold, "Met without quorum; {ctx}");
+                assert_eq!(s.severity, agg_severity, "Met severity; {ctx}");
+                assert_eq!(s.flags, agg_flags, "Met flags; {ctx}");
+            }
+        }
+        let has_quorum = matches!(q, Quorum::Met(_) | Quorum::Contested(_));
+
+        // is_safe_quorum counts the same responders: with the most permissive
+        // ceiling it is true exactly when quorum has a quorum.
+        let permissive = client.is_safe_quorum(
+            &asset,
+            &attestors,
+            &threshold,
+            &SEVERITY_CRITICAL,
+            &max_age_secs,
+        );
+        assert_eq!(permissive, has_quorum, "responder counts disagree; {ctx}");
+
+        // is_safe_quorum is true only when quorum is Met or Contested and the
+        // conservative aggregate is inside the ceiling.
+        let inside_ceiling = agg_severity <= ceiling
+            && !(agg_flags & CONFISCATION_MASK != 0 && ceiling < SEVERITY_HIGH);
+        if safe {
+            assert!(has_quorum, "safe without Met/Contested; {ctx}");
+            assert!(inside_ceiling, "safe outside the ceiling; {ctx}");
+        }
+        assert_eq!(
+            safe,
+            has_quorum && inside_ceiling,
+            "is_safe_quorum vs model; {ctx}"
+        );
+    }
 }

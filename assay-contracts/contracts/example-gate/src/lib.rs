@@ -10,8 +10,9 @@
 //! time it depends only on that interface crate; at run time it still talks to
 //! a deployed registry address it was constructed with.
 //!
-//! It is deliberately not a vault. It stores a balance and nothing else, so
-//! the only thing worth reading here is the gate.
+//! It is deliberately not a vault. It stores a balance and nothing else (it
+//! performs bookkeeping only and moves no tokens — see [`deposit`](ExampleGate::deposit)),
+//! so the only thing worth reading here is the gate.
 //!
 //! See `docs/integrating.md` for the deployed testnet registry address and the
 //! deploy command that wires it in.
@@ -28,8 +29,22 @@ use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, 
 // different ABI than the one deployed. `Safety` is not named below: it
 // arrives as the client's return type.
 use assay_gate::{
-    check_policy, PolicyViolation, SafetyRegistryClient, MECH_AUTH_REVOCABLE, MECH_CLAWBACK_ENABLED,
+    check_policy, PolicyViolation, SafetyRegistryClient, MECH_AUTH_REQUIRED, MECH_AUTH_REVOCABLE,
+    MECH_BLOCKLISTED, MECH_CLAWBACK_ENABLED, MECH_DOMAIN_UNVERIFIED, MECH_FLAGS_LOCKED,
 };
+
+/// The mask of all mechanic bits defined by Assay (bits 0 through 5:
+/// `MECH_AUTH_REQUIRED..=MECH_BLOCKLISTED`).
+///
+/// Any bit outside this mask is not a recognized mechanic. A constructor
+/// accepting bits outside this mask would allow typos (such as `0x60` meant as `0x06`)
+/// that silently fail to check the intended powers.
+pub const VALID_MECHANICS_MASK: u32 = MECH_AUTH_REQUIRED
+    | MECH_AUTH_REVOCABLE
+    | MECH_CLAWBACK_ENABLED
+    | MECH_FLAGS_LOCKED
+    | MECH_DOMAIN_UNVERIFIED
+    | MECH_BLOCKLISTED;
 
 /// Mechanics this gate refuses outright, whatever the severity number says.
 ///
@@ -68,6 +83,12 @@ pub const DEFAULT_MAX_SEVERITY: u32 = MAX_SEVERITY;
 
 /// How stale an attestation may be before this gate stops trusting it.
 ///
+/// Freshness is inclusive at the boundary: an attestation is trusted while
+/// `now - attested_at <= MAX_ATTESTATION_AGE` (strictly stale when
+/// `now - attested_at > MAX_ATTESTATION_AGE`). An attestation evaluated at
+/// exactly `attested_at + MAX_ATTESTATION_AGE` (86,400s) is fresh and admitted;
+/// at `attested_at + MAX_ATTESTATION_AGE + 1` (86,401s) it is stale and refused.
+///
 /// Twenty-four hours is this contract's policy, not Assay's. The registry
 /// exposes `attested_at` and takes the tolerance as a parameter precisely
 /// because a deposit gate and a large settlement should not be forced to agree.
@@ -99,6 +120,14 @@ enum DataKey {
     Balance(Address, Address),
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Policy {
+    pub max_severity: u32,
+    pub max_attestation_age: u64,
+    pub refused_mechanics: u32,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -114,6 +143,14 @@ pub enum Error {
     SeverityTooHigh = 4,
     /// A caller supplied a policy that is outside the supported range.
     InvalidPolicy = 5,
+    /// Deposit amount must be positive.
+    InvalidAmount = 6,
+    /// Deposited balance would overflow.
+    BalanceOverflow = 7,
+    /// The stored attestation is internally inconsistent: the clawback
+    /// capability is set below `SEVERITY_HIGH`. The registry refuses to write
+    /// this, but a gate must not depend on the writer having been correct.
+    Inconsistent = 8,
 }
 
 #[contract]
@@ -136,6 +173,9 @@ impl ExampleGate {
         if max_severity > 4 {
             return Err(Error::InvalidPolicy);
         }
+        if refused_mechanics & !VALID_MECHANICS_MASK != 0 {
+            return Err(Error::InvalidPolicy);
+        }
 
         env.storage().instance().set(&DataKey::Registry, &registry);
         env.storage()
@@ -147,10 +187,37 @@ impl ExampleGate {
         env.storage()
             .instance()
             .set(&DataKey::RefusedMechanics, &refused_mechanics);
+        extend_instance(&env);
         Ok(())
     }
 
+    /// Exposes this gate's configured policy: severity ceiling, maximum attestation age,
+    /// and refused mechanics mask as set at construction.
+    pub fn policy(env: Env) -> Policy {
+        Policy {
+            max_severity: env
+                .storage()
+                .instance()
+                .get(&DataKey::MaxSeverity)
+                .unwrap_or(DEFAULT_MAX_SEVERITY),
+            max_attestation_age: env
+                .storage()
+                .instance()
+                .get(&DataKey::MaxAttestationAge)
+                .unwrap_or(DEFAULT_MAX_ATTESTATION_AGE),
+            refused_mechanics: env
+                .storage()
+                .instance()
+                .get(&DataKey::RefusedMechanics)
+                .unwrap_or(DEFAULT_REFUSED_MECHANICS),
+        }
+    }
+
     /// Accepts a deposit, but only in an asset the issuer cannot claw back.
+    ///
+    /// NOTE: This worked example records internal bookkeeping only and moves no tokens.
+    /// It increments an internal ledger balance counter and does NOT invoke `token::Client::transfer`.
+    /// Production integrations custodying real assets must call the token contract to transfer funds.
     ///
     /// The read is a cross-contract call in the same transaction as the
     /// deposit, so the attestation cannot change between the check and the
@@ -160,20 +227,35 @@ impl ExampleGate {
     pub fn deposit(env: Env, asset: Address, from: Address, amount: i128) -> Result<(), Error> {
         from.require_auth();
 
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
         Self::assert_safe(&env, &asset)?;
 
         let key = DataKey::Balance(asset, from);
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        env.storage().persistent().set(&key, &(current + amount));
+        let new_balance = current.checked_add(amount).ok_or(Error::BalanceOverflow)?;
+        env.storage().persistent().set(&key, &new_balance);
+        extend_balance(&env, &key);
+        extend_instance(&env);
         Ok(())
     }
 
     /// Reports whether [`Self::deposit`] would admit this asset right now.
     ///
-    /// Exposed so a client can show the reason before spending a fee on a
-    /// transaction that would revert.
+    /// Returns `Ok(())` if the asset meets policy, or `Err(Error)` with the
+    /// specific refusal reason if it does not.
+    pub fn admission(env: Env, asset: Address) -> Result<(), Error> {
+        Self::assert_safe(&env, &asset)
+    }
+
+    /// Reports whether [`Self::deposit`] would admit this asset right now.
+    ///
+    /// Kept for backward compatibility. Prefer [`Self::admission`] to obtain
+    /// the refusal reason without submitting a transaction that reverts.
     pub fn would_admit(env: Env, asset: Address) -> bool {
-        Self::assert_safe(&env, &asset).is_ok()
+        Self::admission(env, asset).is_ok()
     }
 
     pub fn balance(env: Env, asset: Address, holder: Address) -> i128 {
@@ -221,9 +303,10 @@ impl ExampleGate {
         // first, then the severity ceiling — without which an asset that is
         // critical purely by reputation passes the mask and is admitted (see
         // DOGE in the module docs and docs/integrating.md) — then the
-        // refused-mechanics mask. Mapping the violation back to this
-        // contract's error keeps every refusal path exactly where a caller
-        // already knows to look.
+        // confiscation invariant, which re-checks the stored attestation
+        // rather than trusting the writer, then the refused-mechanics mask.
+        // Mapping the violation back to this contract's error keeps every
+        // refusal path exactly where a caller already knows to look.
         check_policy(
             &safety,
             env.ledger().timestamp(),
@@ -234,9 +317,24 @@ impl ExampleGate {
         .map_err(|violation| match violation {
             PolicyViolation::AttestationStale => Error::AttestationStale,
             PolicyViolation::SeverityTooHigh => Error::SeverityTooHigh,
+            PolicyViolation::Inconsistent => Error::Inconsistent,
             PolicyViolation::IssuerCanTakeIt => Error::IssuerCanTakeIt,
         })
     }
+}
+
+/// Extends the contract instance's TTL to the network maximum. Extending the
+/// instance also extends the contract code entry, so the configuration and the
+/// wasm stay live as long as the gate is being written to.
+fn extend_instance(env: &Env) {
+    let max = env.storage().max_ttl();
+    env.storage().instance().extend_ttl(max, max);
+}
+
+/// Extends one balance entry's TTL to the network maximum.
+fn extend_balance(env: &Env, key: &DataKey) {
+    let max = env.storage().max_ttl();
+    env.storage().persistent().extend_ttl(key, max, max);
 }
 
 #[cfg(test)]

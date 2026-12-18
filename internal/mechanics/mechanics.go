@@ -10,16 +10,23 @@ package mechanics
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/use-assay/assay/internal/assetlist"
+	"github.com/use-assay/assay/internal/clockskew"
 	"github.com/use-assay/assay/internal/horizon"
 	"github.com/use-assay/assay/internal/sep1"
 	"github.com/use-assay/assay/internal/stellarexpert"
 )
+
+// ErrPartialCheckSet reports that an engine has a subset of default checks
+// without the required AllowPartialCheckSet option (issue #404).
+var ErrPartialCheckSet = errors.New("mechanics: partial check set requires explicit AllowPartialCheckSet")
 
 // TimeFormat is the one wire format for every time value Assay emits (issue
 // #52): UTC, RFC 3339, whole-second precision (RFC 3339 "Z" form, no
@@ -112,6 +119,10 @@ type Evidence struct {
 	// reproducing. A future encoding may bind it; that would be a version bump.
 	RequestedURL string `json:"requested_url,omitempty"`
 	Claim        string `json:"claim"`
+	// Outcome is a machine-readable result used by consumers such as the
+	// history view. It is deliberately outside the evidence_hash preimage,
+	// which encodes only Source, URL and Claim.
+	Outcome EvidenceOutcome `json:"-"`
 	// RetrievedAt is when this specific fact was observed from the source (or
 	// when the attempt was made, if the fetch failed).
 	//
@@ -139,6 +150,44 @@ type Evidence struct {
 	// and must be distinguishable by a program, not only by the wording of
 	// Claim.
 	Refused bool `json:"refused,omitempty"`
+	// LatestLedger is the ledger sequence Horizon reported when answering
+	// (issue #402). Observation time (RetrievedAt) is wall-clock; the ledger
+	// sequence is the ledger's own clock and lets a verifier ask "what did the
+	// ledger say at ledger N" from an archive node.
+	//
+	// It is metadata outside the evidence_hash preimage, matching RequestedURL:
+	// adding it does not change the digest of an otherwise unchanged report.
+	LatestLedger int64 `json:"latest_ledger,omitempty"`
+	// LedgerSequence is an alias for LatestLedger.
+	LedgerSequence int64 `json:"ledger_sequence,omitempty"`
+}
+
+// EvidenceOutcome classifies a result that must not be reconstructed from
+// claim text, which can contain issuer-controlled values.
+type EvidenceOutcome string
+
+// EvidenceOutcome values classify structured evidence results for consumers.
+const (
+	EvidenceOutcomeListed    EvidenceOutcome = "listed"
+	EvidenceOutcomeMalicious EvidenceOutcome = "malicious"
+	EvidenceOutcomeBlocked   EvidenceOutcome = "blocked"
+)
+
+// UnmarshalJSON decodes an Evidence object, ensuring LatestLedger and
+// LedgerSequence remain synchronized if either was emitted in JSON.
+func (e *Evidence) UnmarshalJSON(b []byte) error {
+	type wire Evidence
+	var w wire
+	if err := json.Unmarshal(b, &w); err != nil {
+		return fmt.Errorf("evidence: %w", err)
+	}
+	*e = Evidence(w)
+	if e.LatestLedger == 0 && e.LedgerSequence > 0 {
+		e.LatestLedger = e.LedgerSequence
+	} else if e.LedgerSequence == 0 && e.LatestLedger > 0 {
+		e.LedgerSequence = e.LatestLedger
+	}
+	return nil
 }
 
 // Finding is one check's result.
@@ -161,6 +210,10 @@ type Finding struct {
 	// evidence of abuse does not become less true when a second source is
 	// down.
 	Undetermined bool `json:"undetermined"`
+	// UndeterminedSource names the source (or comma-joined sources) that caused
+	// this finding to be undetermined. Set explicitly by each check at the point
+	// where Undetermined is set, so attribution never depends on parsing Reasoning.
+	UndeterminedSource string `json:"undetermined_source,omitempty"`
 	// UndeterminedBySource records which source caused this finding to be
 	// undetermined. This distinguishes a source failing (e.g. StellarExpert
 	// unreachable) from a source being skipped (e.g. home_domain empty).
@@ -179,7 +232,12 @@ type Finding struct {
 	MechanicNames []string `json:"mechanics"`
 	// Accountability is set only by the check that establishes it.
 	Accountability *Accountability `json:"accountability,omitempty"`
-	Evidence       []Evidence      `json:"evidence"`
+	// AccountabilityReason classifies why the accountability verdict was
+	// reached, so consumers can distinguish "could not fetch" from "fetched
+	// but not claimed" from JSON alone. Absent when the check did not
+	// classify the verdict (for example a verified claim).
+	AccountabilityReason *AccountabilityReason `json:"accountability_reason,omitempty"`
+	Evidence             []Evidence            `json:"evidence"`
 }
 
 // Subject is the pre-fetched state a check reasons over. Checks must not reach
@@ -192,12 +250,52 @@ type Finding struct {
 // twenty seconds after the Horizon one must not report Horizon's instant.
 type Subject struct {
 	Asset Asset
-	Stat  *horizon.AssetStat
+	// HorizonURL is the base URL of the Horizon instance that answered this
+	// scan (e.g. "https://horizon.stellar.org" or "https://horizon-testnet.stellar.org").
+	// When empty, Horizon evidence URLs fall back to the DefaultURL for the
+	// Subject's Network.
+	HorizonURL string
+	Stat       *horizon.AssetStat
 	// StatFetchedAt is when Horizon answered the /assets lookup.
 	StatFetchedAt time.Time
-	Issuer        *horizon.Account
+	// StatLedger is the ledger sequence Horizon reported for the /assets query.
+	StatLedger int64
+	Issuer     *horizon.Account
 	// IssuerFetchedAt is when Horizon answered the issuer /accounts lookup.
 	IssuerFetchedAt time.Time
+	// IssuerLedger is the ledger sequence Horizon reported for the /accounts query.
+	IssuerLedger int64
+	// IssuerMerged is set when the issuer account returned 404 from Horizon's
+	// /accounts endpoint, indicating the account has been merged. The asset
+	// record (Stat) may still exist. The capability check is undetermined in
+	// this case because the second copy of flags is unavailable.
+	IssuerMerged bool
+
+	// SACAdmin is the administrator of the asset's Stellar Asset Contract, as a
+	// G… or C… strkey, when it could be read (#356). It defaults to the issuer
+	// when the SAC is first enabled and can be moved with the SAC's set_admin
+	// (CAP-46-06). Once moved, the issuer flags no longer describe who can mint,
+	// claw back or set_authorized through the contract.
+	//
+	// It is evidence only: nothing in the severity rules reads it. When it was
+	// not read, SACAdmin is empty and SACAdminErr/SACAdminSkipped says why — the
+	// two are distinct, because "the RPC failed" and "no RPC endpoint was
+	// configured" are different facts from "the admin is the issuer".
+	SACAdmin string
+	// SACAddress is the SAC whose admin was read, so the statement can be
+	// re-checked against a specific contract.
+	SACAddress string
+	// SACAdminURL attributes the admin read to the RPC endpoint or explorer page.
+	SACAdminURL string
+	// SACAdminErr records why the admin could not be read, verbatim.
+	SACAdminErr string
+	// SACAdminSkipped records that the lookup was not attempted at all (no RPC
+	// endpoint configured for this network), which is not the same as a failed
+	// fetch.
+	SACAdminSkipped     string
+	SACAdminFetchedAt   time.Time
+	SACAdminAttemptedAt time.Time
+	SACAdminLedger      int64
 
 	// Toml is the issuer's stellar.toml if it resolved. TomlErr records why it
 	// did not, and is reported verbatim rather than being smoothed over.
@@ -250,6 +348,23 @@ type Subject struct {
 	// that ran it and found nothing.
 	BlockedSkipped string
 
+	// ExpertAsset is StellarExpert's asset-level metadata (supply, trustline
+	// counters and the published rating) when it could be retrieved.
+	// ExpertAssetErr records why it could not, and ExpertAssetURL attributes
+	// either statement to the exact endpoint that made it. It is best-effort:
+	// an outage leaves ExpertAsset nil with a non-empty Err, the reputation
+	// check reports the gap as undetermined, and the scan itself still
+	// succeeds. The values are descriptive source data, never an Assay score,
+	// so they are evidence only and are not consulted by the severity rules.
+	//
+	// FetchedAt is when the endpoint answered; AttemptedAt is when it was
+	// asked, for failure evidence, which has no completion time to carry.
+	ExpertAsset            *stellarexpert.Asset
+	ExpertAssetURL         string
+	ExpertAssetErr         string
+	ExpertAssetFetchedAt   time.Time
+	ExpertAssetAttemptedAt time.Time
+
 	// AssetLists are the SEP-0042 curated lists consulted for this asset, one
 	// entry per configured list, in configuration order. Empty when no list is
 	// configured — which is the default, because shipping a default list would
@@ -266,7 +381,19 @@ type Subject struct {
 	// Holder is the account ID of a specific holder when per-trustline analysis
 	// was requested. Empty when no holder was specified; the trustline check is
 	// not run in that case and behavior is identical to a no-holder scan.
+	//
+	// When the caller supplied a muxed address (M…), Holder is the base G…
+	// account the muxed address resolves to, because a muxed account has no
+	// ledger entry of its own (SEP-23). HolderMuxed then carries the address the
+	// caller actually asked about, so the report can state the resolution.
 	Holder string
+	// HolderMuxed is the original M… address a caller supplied as the holder,
+	// when it was muxed. Empty for a plain G… holder. It is reported as
+	// attributed evidence by the trustline check and never affects severity.
+	HolderMuxed string
+	// HolderMuxedID is the 64-bit multiplexing id decoded from HolderMuxed. It
+	// is meaningful only when HolderMuxed is set.
+	HolderMuxedID uint64
 	// HolderTrustline is the holder's balance entry for this asset. Populated
 	// when Holder is non-empty and the holder holds the asset.
 	// HolderTrustlineErr records why it was not available.
@@ -280,6 +407,23 @@ type Subject struct {
 	// completion time — the source did answer, "not listed".
 	HolderFetchedAt   time.Time
 	HolderAttemptedAt time.Time
+	// HolderLedger is the ledger sequence Horizon reported for the holder trustline query.
+	HolderLedger int64
+
+	// HolderContract marks a C… contract holder (issue #619). A contract
+	// cannot hold a trustline: its balance of a classic asset is an entry in
+	// the asset's Stellar Asset Contract storage, read over Stellar RPC rather
+	// than Horizon. HolderTrustline then carries that entry's authorized and
+	// clawback fields (IsAuthorizedToMaintainLiabilities is always false: a
+	// SAC balance has no partial-freeze state), and the other Holder* fields
+	// keep their meaning with RPC as the source.
+	HolderContract bool
+	// HolderSAC is the SAC address the contract holder's balance was read
+	// from. Set only with HolderContract.
+	HolderSAC string
+	// HolderSourceURL is the RPC endpoint the contract holder's balance was
+	// read through, cited as the evidence URL. Set only with HolderContract.
+	HolderSourceURL string
 
 	// ScannedAt is when the scan started. It is the report-level timestamp:
 	// evidence carries the time of the source it came from, and the report
@@ -349,6 +493,25 @@ type AssetListSignal struct {
 	Err string
 }
 
+// SourceOutcome is one data source consulted during a scan: its name, the URL
+// that was requested, the outcome, and when it was attempted or answered.
+type SourceOutcome struct {
+	// Source is the stable identifier used elsewhere in the report
+	// (e.g. "horizon", "stellar.toml", "stellar.expert/directory").
+	Source string `json:"source"`
+	// URL is the endpoint that was consulted (or would have been, for skipped).
+	URL string `json:"url,omitempty"`
+	// Outcome is one of: "answered", "not_listed", "failed", "skipped".
+	//   answered   – the source returned data for this asset.
+	//   not_listed – the source answered but had no entry for the asset.
+	//   failed     – the fetch or parse failed; details are in Evidence.
+	//   skipped    – the source was not consulted (e.g. no home_domain).
+	Outcome string `json:"outcome"`
+	// RetrievedAt is when the source answered or when the attempt was made
+	// for a failed fetch. Zero for skipped sources.
+	RetrievedAt CanonicalTime `json:"retrieved_at,omitempty"`
+}
+
 // ReportSchemaVersion is the current value Report.SchemaVersion marshals as
 // (issue #44). Bump it on any breaking change to the report JSON shape; see
 // the compatibility rule on the field.
@@ -376,6 +539,36 @@ func (s *Subject) DomainVerified() bool {
 	return s.Toml.Claims(s.Asset.Code, s.Asset.Issuer)
 }
 
+func (s *Subject) statLedger() int64 {
+	if s.StatLedger > 0 {
+		return s.StatLedger
+	}
+	if s.Stat != nil && s.Stat.LatestLedger > 0 {
+		return s.Stat.LatestLedger
+	}
+	return 0
+}
+
+func (s *Subject) issuerLedger() int64 {
+	if s.IssuerLedger > 0 {
+		return s.IssuerLedger
+	}
+	if s.Issuer != nil && s.Issuer.LatestLedger > 0 {
+		return s.Issuer.LatestLedger
+	}
+	return 0
+}
+
+func (s *Subject) holderLedger() int64 {
+	if s.HolderLedger > 0 {
+		return s.HolderLedger
+	}
+	if s.HolderTrustline != nil && s.HolderTrustline.LatestLedger > 0 {
+		return s.HolderTrustline.LatestLedger
+	}
+	return 0
+}
+
 // Check is a single mechanic classifier. Implementations are pure functions
 // over the Subject and must not perform I/O.
 type Check interface {
@@ -383,6 +576,18 @@ type Check interface {
 	ID() string
 	// Describe states what the check concludes, and what it does not.
 	Describe() string
+	// Inputs names the Subject fields the check reads, by their Go field name
+	// (for example "Stat" or "Toml").
+	//
+	// It is a declaration, not a mechanism: Run can still read anything
+	// reachable from the Subject. What it buys is auditability and a test.
+	// Severity derives only from capability checks, and that property is easier
+	// to keep when each check's inputs are explicit; the list also documents
+	// which sources a check depends on, which is what decides undetermined
+	// (#413). A test in this package (TestChecksDeclareTheirInputs) fails when
+	// varying an undeclared field changes the check's finding, so the list
+	// cannot quietly go stale.
+	Inputs() []string
 	// Run classifies the subject.
 	Run(ctx context.Context, s *Subject) (Finding, error)
 }
@@ -413,6 +618,10 @@ type Report struct {
 
 	// Accountability is reported alongside severity, never folded into it.
 	Accountability Accountability `json:"accountability"`
+	// AccountabilityReason classifies why the accountability verdict was
+	// reached. It is report metadata, not part of the hashed evidence
+	// preimage; see docs/contract-interface.md for the encoding decision.
+	AccountabilityReason *AccountabilityReason `json:"accountability_reason,omitempty"`
 
 	// State is the overall verdict state of the report:
 	//   - "valid": a fresh, complete verdict.
@@ -475,6 +684,13 @@ type Report struct {
 	// Checks is retained for the legacy evidence preimage encoding.
 	Checks []string `json:"-"`
 
+	// PartialCheckSet reports that the engine ran with a check set smaller than
+	// the default under the explicit AllowPartialCheckSet option (issue #404).
+	// Such reports are refused by attest.FromReport.
+	PartialCheckSet bool `json:"partial_check_set,omitempty"`
+	// AllowPartialCheckSet records that the partial check set was explicitly allowed.
+	AllowPartialCheckSet bool `json:"allow_partial_check_set,omitempty"`
+
 	// ScannerBound opts this report into the v4 preimage encoding, which
 	// adds a `scanner` line naming the code that produced the report
 	// (issue #40). scan.Scanner sets it on every report it produces (#271);
@@ -485,10 +701,32 @@ type Report struct {
 	// carry the fact that it was produced under identity binding.
 	ScannerBound bool `json:"scanner_bound,omitempty"`
 
-	Mechanics     Mechanic   `json:"-"`
-	MechanicNames []string   `json:"mechanics"`
-	Findings      []Finding  `json:"findings"`
-	Evidence      []Evidence `json:"evidence"`
+	// ScannerVersion names the build that produced this report (#764): the
+	// release tag, or "dev+<commit>" for a development build. It is report
+	// metadata outside the evidence preimage (like AccountabilityReason and
+	// Sources), so adding it changes no existing evidence hash. A consumer
+	// comparing two verdicts can tell whether the scanner changed between
+	// them, which scanner_bound alone cannot say.
+	ScannerVersion string `json:"scanner_version,omitempty"`
+
+	// Sources summarises each data source consulted during the scan: its URL,
+	// outcome and retrieval time. It is JSON-only and outside the evidence
+	// preimage (like RequestedURL and LatestLedger), so adding it does not
+	// change the hash of any existing report. Its purpose is to let a
+	// consumer answer "which source failed?" without parsing Evidence claims
+	// in English — the first debugging step docs/debugging-a-verdict.md
+	// currently asks the reader to perform by hand.
+	//
+	// Outcome values: "answered" (source returned data), "not_listed" (source
+	// answered but the asset was not found), "failed" (fetch or parse error),
+	// "skipped" (source was not consulted — e.g. blocklist needs home_domain).
+	Sources []SourceOutcome `json:"sources,omitempty"`
+
+	Mechanics     Mechanic                `json:"-"`
+	MechanicNames []string                `json:"mechanics"`
+	Findings      []Finding               `json:"findings"`
+	Evidence      []Evidence              `json:"evidence"`
+	ClockSkews    []clockskew.Observation `json:"clock_skews,omitempty"`
 
 	// ObservationWindowStart is the start of the observation window for this report.
 	ObservationWindowStart time.Time `json:"observation_window_start,omitempty"`
@@ -507,19 +745,65 @@ type Report struct {
 	ScannedAt CanonicalTime `json:"scanned_at"`
 }
 
-// Engine runs a set of checks over a Subject.
-type Engine struct {
-	Checks []Check
+// Option configures an Engine.
+type Option func(*Engine)
+
+// AllowPartialCheckSet explicitly permits an engine to run with a check set
+// smaller than the default or a subset of default checks (issue #404). Reports
+// produced by such an engine will have PartialCheckSet set to true and will be
+// refused by attest.FromReport.
+func AllowPartialCheckSet() Option {
+	return func(e *Engine) {
+		e.AllowPartialCheckSet = true
+	}
 }
 
-// NewEngine returns an Engine with the default check set.
-func NewEngine() *Engine {
-	return &Engine{Checks: []Check{
+// WithChecks configures an Engine with specific checks.
+func WithChecks(checks ...Check) Option {
+	return func(e *Engine) {
+		e.Checks = checks
+	}
+}
+
+// Engine runs a set of checks over a Subject.
+type Engine struct {
+	Checks               []Check
+	AllowPartialCheckSet bool
+}
+
+// defaultCheckIDs lists the stable IDs of the full default check set.
+var defaultCheckIDs = []string{"capability", "mutability", "reputation", "sep1-domain"}
+
+// IsPartialCheckSet reports whether the engine runs a check set smaller than
+// the default or a subset of the default checks (issue #404).
+func (e *Engine) IsPartialCheckSet() bool {
+	if len(e.Checks) < len(defaultCheckIDs) {
+		return true
+	}
+	have := make(map[string]bool, len(e.Checks))
+	for _, c := range e.Checks {
+		have[c.ID()] = true
+	}
+	for _, id := range defaultCheckIDs {
+		if !have[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// NewEngine returns an Engine. With no options, it uses the default check set.
+func NewEngine(opts ...Option) *Engine {
+	e := &Engine{Checks: []Check{
 		CapabilityCheck{},
 		MutabilityCheck{},
 		DomainCheck{},
 		ReputationCheck{},
 	}}
+	for _, opt := range opts {
+		opt(e)
+	}
+	return e
 }
 
 // CheckIDs returns the stable IDs of the checks this engine runs, sorted so
@@ -577,6 +861,14 @@ func (e *Engine) Run(ctx context.Context, s *Subject) (*Report, error) {
 		UndeterminedBySource: make(map[string]int),
 	}
 
+	if e.IsPartialCheckSet() {
+		if !e.AllowPartialCheckSet {
+			return nil, fmt.Errorf("%w: engine check set is smaller than default without explicit AllowPartialCheckSet", ErrPartialCheckSet)
+		}
+		rep.PartialCheckSet = true
+		rep.AllowPartialCheckSet = true
+	}
+
 	totalChecks := len(e.Checks)
 	undeterminedCount := 0
 
@@ -603,14 +895,20 @@ func (e *Engine) Run(ctx context.Context, s *Subject) (*Report, error) {
 			rep.UndeterminedChecks = append(rep.UndeterminedChecks, f.Check)
 			undeterminedCount++
 
-			// Determine the source that caused the undetermined status.
-			// Priority: 1) evidence source, 2) reasoning keywords, 3) subject fields.
-			source := determineUndeterminedSource(f, s)
-			rep.UndeterminedBySource[source]++
+			src := f.UndeterminedSource
+			if src == "" {
+				src = "unknown"
+			}
+			for _, s := range strings.Split(src, ",") {
+				rep.UndeterminedBySource[strings.TrimSpace(s)]++
+			}
 		}
 
 		if f.Accountability != nil {
 			rep.Accountability = *f.Accountability
+		}
+		if f.AccountabilityReason != nil {
+			rep.AccountabilityReason = f.AccountabilityReason
 		}
 		// The escalation invariant, enforced here rather than left as
 		// convention: a finding marked Escalation may raise the level and set
@@ -658,57 +956,147 @@ func (e *Engine) Run(ctx context.Context, s *Subject) (*Report, error) {
 		return rep.Findings[i].Severity > rep.Findings[j].Severity
 	})
 	sort.Strings(rep.CheckSet)
+	rep.Sources = sourcesFromSubject(s)
 	return rep, nil
 }
 
-// determineUndeterminedSource figures out which source caused a check to be
-// undetermined. It prioritizes: 1) the finding's evidence source, 2) keywords
-// in the reasoning, 3) subject-level failure fields.
-func determineUndeterminedSource(f Finding, s *Subject) string {
-	// 1) Check the finding's evidence for a source attribution.
-	if len(f.Evidence) > 0 {
-		for _, e := range f.Evidence {
-			if e.Source != "" {
-				return e.Source
-			}
+// sourcesFromSubject derives the per-source outcome summary from a Subject.
+// It is called after all checks run and is JSON-only: its output is not part
+// of any evidence preimage.
+func sourcesFromSubject(s *Subject) []SourceOutcome {
+	var out []SourceOutcome
+
+	// Horizon — asset stat (URL not stored in Subject; see Evidence for the full endpoint)
+	statOutcome := "failed"
+	statAt := NewCanonicalTime(s.StatFetchedAt)
+	if s.Stat != nil {
+		statOutcome = "answered"
+	}
+	out = append(out, SourceOutcome{
+		Source:      "horizon",
+		Outcome:     statOutcome,
+		RetrievedAt: statAt,
+	})
+
+	// Horizon — issuer account
+	issuerOutcome := "failed"
+	issuerAt := NewCanonicalTime(s.IssuerFetchedAt)
+	if s.Issuer != nil {
+		issuerOutcome = "answered"
+	}
+	out = append(out, SourceOutcome{
+		Source:      "horizon/account",
+		Outcome:     issuerOutcome,
+		RetrievedAt: issuerAt,
+	})
+
+	// stellar.toml
+	tomlOutcome := "failed"
+	tomlAt := NewCanonicalTime(s.TomlAttemptedAt)
+	if s.TomlErr == "" && s.Toml != nil {
+		tomlOutcome = "answered"
+		if !s.Toml.FetchedAt.IsZero() {
+			tomlAt = NewCanonicalTime(s.Toml.FetchedAt)
 		}
 	}
+	out = append(out, SourceOutcome{
+		Source:      "stellar.toml",
+		URL:         s.TomlURL,
+		Outcome:     tomlOutcome,
+		RetrievedAt: tomlAt,
+	})
 
-	// 2) Check reasoning keywords for source hints.
-	low := strings.ToLower(f.Reasoning)
-	if strings.Contains(low, "horizon") || strings.Contains(low, "asset not found") {
-		return "horizon"
+	// stellar.expert/directory
+	dirOutcome := "failed"
+	dirAt := NewCanonicalTime(s.DirectoryAttemptedAt)
+	if s.DirectoryErr == "" {
+		if s.Directory != nil {
+			dirOutcome = "answered"
+		} else {
+			dirOutcome = "not_listed"
+		}
+		if !s.DirectoryFetchedAt.IsZero() {
+			dirAt = NewCanonicalTime(s.DirectoryFetchedAt)
+		}
 	}
-	if strings.Contains(low, "stellar.expert/directory") || strings.Contains(low, "curated directory") {
-		return "stellar.expert/directory"
-	}
-	if strings.Contains(low, "stellar.expert/blocked") || strings.Contains(low, "blocked-domains") {
-		return "stellar.expert/blocked-domains"
-	}
-	if strings.Contains(low, "home_domain") || strings.Contains(low, "stellar.toml") {
-		return "stellar.toml"
-	}
-	if strings.Contains(low, "trustline") {
-		return "horizon/trustline"
+	out = append(out, SourceOutcome{
+		Source:      "stellar.expert/directory",
+		URL:         s.DirectoryURL,
+		Outcome:     dirOutcome,
+		RetrievedAt: dirAt,
+	})
+
+	// stellar.expert/blocked-domains
+	if s.BlockedSkipped != "" {
+		out = append(out, SourceOutcome{
+			Source:  "stellar.expert/blocked-domains",
+			URL:     s.BlockedURL,
+			Outcome: "skipped",
+		})
+	} else {
+		blockedOutcome := "failed"
+		blockedAt := NewCanonicalTime(s.BlockedAttemptedAt)
+		if s.BlockedErr == "" {
+			if s.Blocked != nil {
+				blockedOutcome = "answered"
+			} else {
+				blockedOutcome = "not_listed"
+			}
+			if !s.BlockedFetchedAt.IsZero() {
+				blockedAt = NewCanonicalTime(s.BlockedFetchedAt)
+			}
+		}
+		out = append(out, SourceOutcome{
+			Source:      "stellar.expert/blocked-domains",
+			URL:         s.BlockedURL,
+			Outcome:     blockedOutcome,
+			RetrievedAt: blockedAt,
+		})
 	}
 
-	// 3) Fall back to subject-level failure fields.
-	if s.Stat == nil {
-		return "horizon"
-	}
-	if s.DirectoryErr != "" {
-		return "stellar.expert/directory"
-	}
-	if s.BlockedErr != "" {
-		return "stellar.expert/blocked-domains"
-	}
-	if s.TomlErr != "" {
-		return "stellar.toml"
-	}
-	if s.HolderTrustlineErr != "" || s.HolderTrustline == nil {
-		return "horizon/trustline"
+	// stellar.expert/asset (best-effort, omitted entirely when not attempted)
+	if s.ExpertAssetURL != "" {
+		expertOutcome := "failed"
+		expertAt := NewCanonicalTime(s.ExpertAssetAttemptedAt)
+		if s.ExpertAssetErr == "" && s.ExpertAsset != nil {
+			expertOutcome = "answered"
+			if !s.ExpertAssetFetchedAt.IsZero() {
+				expertAt = NewCanonicalTime(s.ExpertAssetFetchedAt)
+			}
+		}
+		out = append(out, SourceOutcome{
+			Source:      "stellar.expert/asset",
+			URL:         s.ExpertAssetURL,
+			Outcome:     expertOutcome,
+			RetrievedAt: expertAt,
+		})
 	}
 
-	// 4) Last resort: generic label.
-	return "unknown"
+	// SEP-0042 asset lists — one entry per configured list
+	for _, al := range s.AssetLists {
+		listOutcome := "failed"
+		listAt := NewCanonicalTime(al.AttemptedAt)
+		if al.Err == "" {
+			if al.Listed {
+				listOutcome = "answered"
+			} else {
+				listOutcome = "not_listed"
+			}
+			if !al.FetchedAt.IsZero() {
+				listAt = NewCanonicalTime(al.FetchedAt)
+			}
+		}
+		source := "asset-list"
+		if al.Name != "" {
+			source = "asset-list/" + al.Name
+		}
+		out = append(out, SourceOutcome{
+			Source:      source,
+			URL:         al.URL,
+			Outcome:     listOutcome,
+			RetrievedAt: listAt,
+		})
+	}
+
+	return out
 }
